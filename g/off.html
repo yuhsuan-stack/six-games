@@ -1,0 +1,863 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#F2EEE3">
+<meta name="claude:search" content="對發票小遊戲〈差一號〉：發票一張張往下滑，跟本期號碼全對往右收，沒中往左甩，最壞的是只差一號的。甩掉中獎的，媽媽會幫你對。">
+<title>差一號</title>
+<link rel="icon" href="data:,">
+<style>
+html,body{margin:0;height:100%;background:#ebe6d9;overflow:hidden;overscroll-behavior:none;position:fixed;inset:0;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+#stage{position:absolute;inset:0;touch-action:none;outline:none;cursor:grab}
+#c{position:absolute;inset:0;width:100%;height:100%;display:block}
+#save{position:absolute;opacity:.001;display:none;-webkit-touch-callout:default;-webkit-user-select:auto;user-select:auto;touch-action:none}
+#safe{position:absolute;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+#sorry{position:absolute;inset:0;display:none;align-items:center;justify-content:center;text-align:center;color:#1a1a1a;font:500 18px/1.8 "Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif}
+</style>
+</head>
+<body>
+<div id="stage" role="application" tabindex="0" aria-label="差一號：對發票小遊戲。跟本期號碼全對就往右甩，沒中往左甩，也可以按左右方向鍵。"><canvas id="c"></canvas><img id="save" alt="你的那張發票" draggable="false"></div>
+<div id="safe"></div>
+<div id="sorry">這台裝置畫不出這疊發票，<br>換個瀏覽器再對一次。</div>
+<script>
+/* 差一號（好玩版）｜引擎：畫面座標、WebGL 批次、紙張網格、輸入、主迴圈。畫法跟原版一樣，輸入和暫停重寫 */
+'use strict';
+(function(){
+const D=window.D1=window.D1||{};
+
+/* ───────── 小工具 ───────── */
+const clamp=D.clamp=(x,a=0,b=1)=>x<a?a:x>b?b:x;
+const lerp=D.lerp=(a,b,t)=>a+(b-a)*t;
+D.map=(x,a,b)=>clamp((x-a)/(b-a));
+D.smooth=(a,b,x)=>{const t=clamp((x-a)/(b-a));return t*t*(3-2*t)};
+D.damp=(a,b,k,dt)=>b+(a-b)*Math.exp(-k*dt);
+D.e={out:t=>1-Math.pow(1-t,3),in:t=>t*t*t,io:t=>t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2,
+  back:t=>1+2.6*Math.pow(t-1,3)+1.6*Math.pow(t-1,2),out5:t=>1-Math.pow(1-t,5)};
+D.rng=s=>()=>{s|=0;s=s+0x6D2B79F5|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296};
+D.mk=(w,h)=>{const c=document.createElement('canvas');c.width=Math.max(1,Math.ceil(w));c.height=Math.max(1,Math.ceil(h));return c};
+D.spring=(o,to,k,c,dt)=>{ // o={x,v}；半隱式，分小步才穩
+  const n=Math.ceil(dt/.008);const h=dt/n;for(let i=0;i<n;i++){o.v+=(-k*(o.x-to)-c*o.v)*h;o.x+=o.v*h}return o.x};
+D.calm=!!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches);
+D.buzz=p=>{try{const a=navigator.userActivation;if(a&&!a.hasBeenActive)return;navigator.vibrate&&navigator.vibrate(p)}catch(e){}};
+const mem={};D.store={get(k){try{const v=localStorage.getItem('chayihao2.'+k);if(v!==null)return v}catch(e){}return mem[k]===undefined?null:mem[k]},set(k,v){mem[k]=String(v);try{localStorage.setItem('chayihao2.'+k,v)}catch(e){}}};
+
+/* ───────── 畫面：直式舞台寬 1080 單位，高隨手機比例；兩側有多的就露出紙牆 ───────── */
+const V=D.V={W:1080,H:1920,S:1,ox:0,X0:0,X1:1080,top:0,bot:0};
+let cv,gl,gl2=false,quality=1,texVer=1;
+function layout(){
+  const w=Math.max(1,innerWidth),h=Math.max(1,innerHeight),dpr=Math.min(2,window.devicePixelRatio||1)*quality;
+  cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr);
+  const oldT=V.T,oldH=V.H,oldX=V.X0;
+  if(w/h>1080/1920){V.S=h*dpr/1920;V.H=1920}else{V.S=w*dpr/1080;V.H=h/w*1080}
+  V.T=V.S/quality;                                   // 貼圖永遠照最高畫質做，降解析度只縮畫布
+  V.ox=(w*dpr-1080*V.S)/2;V.X0=-V.ox/V.S;V.X1=1080-V.X0;V.css=dpr;
+  const pr=document.getElementById('safe');let t=0,b=0;
+  if(pr){const c=getComputedStyle(pr);t=parseFloat(c.paddingTop)||0;b=parseFloat(c.paddingBottom)||0}
+  V.top=t*dpr/V.S;V.bot=b*dpr/V.S;
+  V.k=(V.H-1920);                                   // 比 9:16 多出來的高度
+  return !oldT||Math.abs(V.T/oldT-1)>.04||Math.abs(V.H-oldH)>2||Math.abs(V.X0-oldX)>2;
+}
+
+/* ───────── WebGL ───────── */
+const VS=`attribute vec3 aP;attribute vec3 aN;attribute vec2 aU;attribute vec4 aC;attribute vec4 aM;
+uniform vec4 uV;uniform vec3 uE;varying vec3 vN;varying vec2 vU;varying vec4 vC;varying vec3 vM;
+void main(){vN=aN;vU=aU;vC=aC;vM=aM.xyz;
+ float w=(2600.-min(aP.z,2300.))/2600.;vec2 e=uE.xy;
+ vec2 q=(aP.xy-e)+e*w;                              // 透視中心在畫面正中
+ float d=1.-2.*(aM.w+.5+clamp(aP.z/4000.,-.49,.49))/LAYERS.;
+ gl_Position=vec4(q.x*uV.x+uV.z*w,(q.y*uV.y+uV.w*w)*uE.z,d*w,w);}`;
+const FS=`precision highp float;varying vec3 vN;varying vec2 vU;varying vec4 vC;varying vec3 vM;
+uniform sampler2D T,G;uniform float uG;
+const vec3 L=vec3(-.46,-.56,.689);
+float shade(vec3 n){float d=dot(n,L)/L.z;return d<1.?mix(.68,1.,smoothstep(-.35,1.,d)):1.+.075*smoothstep(1.,1.45,d);}
+void main(){
+ vec4 t=texture2D(T,vU,-.5);vec4 g=texture2D(G,gl_FragCoord.xy/256.);vec3 gr=(g.rgb-.5)*uG;
+ vec4 o;float m=vM.x;
+ if(m<.5){                                          // 0 紙：有光、有背面
+  if(t.a<.01)discard;
+  vec3 n=normalize(vN);vec3 c=t.rgb/t.a;
+  if(n.z<0.){n=-n;float k=dot(c,vec3(.333));c=vec3(.905,.885,.835)*mix(.955,1.,smoothstep(.2,.8,k));}
+  float s=shade(n);
+  // 感熱紙的光澤：很淡的一條
+  float sp=pow(max(dot(n,normalize(L+vec3(0.,0.,1.))),0.),42.)-.55;
+  c*=mix(vec3(.86,.835,.79),vec3(1.),clamp((s-.68)/.32,0.,1.))*s;
+  c+=.045*max(sp,0.);
+  o=vec4(c*vC.rgb+gr,1.)*t.a*vC.a;
+ }else if(m<1.5){                                   // 1 柔影：vU 是 -1..1 的紙，外面是散開
+  vec2 a=abs(vU);vec2 d=smoothstep(vec2(1.)+vM.yz,vec2(1.)-vM.yz,a);
+  o=vec4(vC.rgb,1.)*(d.x*d.y*vC.a);
+ }else if(m<2.5){                                   // 2 貼圖
+  o=t*vec4(vC.rgb,1.)*vC.a;o.rgb+=gr*o.a;
+ }else if(m<3.5){                                   // 3 墨：紅色頻道存筆順進度
+  float p=t.r/max(t.a,.004);float a=t.a*(vM.y>=1.?1.:smoothstep(vM.y,vM.y-.02,p))*vC.a;
+  if(a<.004)discard;
+  vec3 n=normalize(vN);if(n.z<0.)discard;
+  o=vec4(vC.rgb*mix(1.,shade(n),.8)+gr,1.)*a;
+ }else if(m<4.5){                                   // 4 純色
+  o=vec4(vC.rgb+gr,1.)*vC.a;
+ }else if(m<5.5){                                   // 5 熱到發黑：貼圖存門檻
+  float a=smoothstep(1.-vM.y,1.-vM.y+vM.z,t.r)*t.a*vC.a;o=vec4(vC.rgb+gr,1.)*a;
+ }else{                                             // 6 光暈（vU -1..1）
+  float r=length(vU);float a=pow(max(1.-r,0.),vM.y)*vC.a;o=vec4(vC.rgb,1.)*a;
+ }
+ gl_FragColor=o;}`;
+let prog,loc={},vb,ib,grainTex;
+const MAXV=16000,F=16,buf=new Float32Array(MAXV*F),idx=new Uint16Array(MAXV*6);
+let nv=0,ni=0,layer=0,curT=null,curB=0,white;
+function compile(){
+  const mk=(t,s)=>{const h=gl.createShader(t);gl.shaderSource(h,s.replace('LAYERS','1024'));gl.compileShader(h);
+    if(!gl.getShaderParameter(h,gl.COMPILE_STATUS)&&!gl.isContextLost())console.error(gl.getShaderInfoLog(h));return h};
+  prog=gl.createProgram();gl.attachShader(prog,mk(gl.VERTEX_SHADER,VS));gl.attachShader(prog,mk(gl.FRAGMENT_SHADER,FS));
+  gl.linkProgram(prog);gl.useProgram(prog);
+  for(const n of['uV','uE','T','G','uG'])loc[n]=gl.getUniformLocation(prog,n);
+  vb=gl.createBuffer();ib=gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER,vb);gl.bufferData(gl.ARRAY_BUFFER,buf.byteLength,gl.DYNAMIC_DRAW);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,idx.byteLength,gl.DYNAMIC_DRAW);
+  [['aP',3,0],['aN',3,12],['aU',2,24],['aC',4,32],['aM',4,48]].forEach(([n,s,o])=>{const a=gl.getAttribLocation(prog,n);
+    if(a>=0){gl.enableVertexAttribArray(a);gl.vertexAttribPointer(a,s,gl.FLOAT,false,64,o)}});
+  gl.uniform1i(loc.T,0);gl.uniform1i(loc.G,1);
+  gl.enable(gl.BLEND);gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);
+  // 印刷顆粒
+  const n=256,r=D.rng(7),d=new Uint8Array(n*n*4);for(let i=0;i<n*n;i++){for(let k=0;k<3;k++)d[i*4+k]=128+(r()-.5)*236;d[i*4+3]=255}
+  grainTex=gl.createTexture();gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,grainTex);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,n,n,0,gl.RGBA,gl.UNSIGNED_BYTE,d);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.activeTexture(gl.TEXTURE0);
+  white=null;curT=null;
+}
+/* 貼圖：記住怎麼畫，需要時才畫；換尺寸或 WebGL 掉了就重畫 */
+D.tex=(w,h,draw,o)=>({w,h,draw,o:o||{},gl:null,ver:0});
+D.free=t=>{if(t&&t.gl&&gl){gl.deleteTexture(t.gl);t.gl=null}};
+function build(t){
+  if(t.fbo)return;
+  if(t.gl)gl.deleteTexture(t.gl);
+  const lim=t.o.max||1.5,q=t.scale=clamp(V.T*(t.o.q||1),.42,lim);
+  const c=D.mk(t.w*q,t.h*q),g=c.getContext('2d');g.scale(c.width/t.w,c.height/t.h);t.draw(g,t);
+  t.gl=gl.createTexture();t.ver=texVer;gl.bindTexture(gl.TEXTURE_2D,t.gl);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,true);gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL,gl.NONE);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,c);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl2&&t.o.wrap?gl.REPEAT:gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  if(gl2){gl.generateMipmap(gl.TEXTURE_2D);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+    const e=gl.getExtension('EXT_texture_filter_anisotropic');if(e)gl.texParameteri(gl.TEXTURE_2D,e.TEXTURE_MAX_ANISOTROPY_EXT,4)}
+  else gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  c.width=c.height=0;curT=null;
+}
+D.warm=t=>{if(gl&&!gl.isContextLost()&&(!t.gl||t.ver!==texVer)&&!t.fbo){flush();build(t);return true}return false};
+D.fbo=(scale)=>{                                     // 整個視窗大小的畫布，給第一段把飛落的發票疊成牆
+  const w=Math.round(cv.width*scale),h=Math.round(cv.height*scale),t={fbo:1,w:V.X1-V.X0,h:V.H,gl:gl.createTexture(),pw:w,ph:h};
+  gl.bindTexture(gl.TEXTURE_2D,t.gl);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+  for(const k of[gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,k,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  t.fb=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,t.fb);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t.gl,0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);curT=null;return t};
+D.into=(t,fn)=>{flush();const a=2/(V.X1-V.X0);gl.uniform4f(loc.uV,a,-2/V.H,-1-V.X0*a,1);gl.bindFramebuffer(gl.FRAMEBUFFER,t.fb);gl.viewport(0,0,t.pw,t.ph);gl.disable(gl.DEPTH_TEST);
+  gl.uniform3f(loc.uE,540,V.H/2,-1);gl.uniform1f(loc.uG,0);const l=layer;fn();flush();layer=l;
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,cv.width,cv.height);gl.enable(gl.DEPTH_TEST);gl.uniform3f(loc.uE,540,V.H/2,1);gl.uniform1f(loc.uG,GR)};
+const GR=.089;                                        // 跟定稿一樣，正負十階
+function flush(){
+  if(!ni)return;
+  gl.bufferSubData(gl.ARRAY_BUFFER,0,buf.subarray(0,nv*F));gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER,0,idx.subarray(0,ni));
+  gl.drawElements(gl.TRIANGLES,ni,gl.UNSIGNED_SHORT,0);D.calls++;nv=ni=0;
+}
+const BL=[()=>gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA),()=>gl.blendFunc(gl.DST_COLOR,gl.ONE_MINUS_SRC_ALPHA),()=>gl.blendFunc(gl.ONE,gl.ONE)];
+function use(t,b,need){
+  if(!t){if(!white){white=D.tex(4,4,g=>{g.fillStyle='#fff';g.fillRect(0,0,4,4)});}
+    if(curT)t=curT;else t=white}                    // 純色不挑貼圖，少切一次
+  if(!t.fbo&&(!t.gl||t.ver!==texVer)){flush();build(t)}
+  if(t!==curT){flush();gl.bindTexture(gl.TEXTURE_2D,t.gl);curT=t}
+  if(b!==curB){flush();BL[b]();curB=b}
+  if(nv+need>MAXV)flush();
+}
+const COL=[1,1,1,1];
+function put(x,y,z,nx,ny,nz,u,v,c,m,p1,p2,l){const o=nv++*F;
+  buf[o]=x;buf[o+1]=y;buf[o+2]=z;buf[o+3]=nx;buf[o+4]=ny;buf[o+5]=nz;buf[o+6]=u;buf[o+7]=v;
+  buf[o+8]=c[0];buf[o+9]=c[1];buf[o+10]=c[2];buf[o+11]=c[3];buf[o+12]=m;buf[o+13]=p1;buf[o+14]=p2;buf[o+15]=l}
+D.top=()=>{layer++};
+/* 平面貼圖：中心 x,y，寬高，旋轉 */
+D.spr=(t,x,y,w,h,o)=>{o=o||{};use(t,o.b||0,4);
+  const r=o.r||0,c=Math.cos(r),s=Math.sin(r),ax=(o.ax===undefined?.5:o.ax)*w,ay=(o.ay===undefined?.5:o.ay)*h,uv=o.uv||[0,0,1,1],L=o.same?layer+o.same:++layer,C=o.c||COL,m=o.m===undefined?2:o.m,k=o.k||0;
+  const a=nv;for(let i=0;i<4;i++){const px=(i&1?w:0)-ax,py=(i>1?h:0)-ay,q=px+k*py;
+    put(x+q*c-py*s,y+q*s+py*c,o.z||0,0,0,1,i&1?uv[2]:uv[0],i>1?uv[3]:uv[1],C,m,o.p1===undefined?1:o.p1,o.p2||0,L)}
+  idx[ni++]=a;idx[ni++]=a+1;idx[ni++]=a+2;idx[ni++]=a+1;idx[ni++]=a+3;idx[ni++]=a+2};
+/* 任意四邊形純色（雷射、條碼） */
+D.poly4=(p,c,o)=>{o=o||{};use(null,o.b||0,4);const a=nv,L=++layer;for(let i=0;i<4;i++)put(p[i*2],p[i*2+1],0,0,0,1,0,0,c,4,0,0,L);
+  idx[ni++]=a;idx[ni++]=a+1;idx[ni++]=a+2;idx[ni++]=a+1;idx[ni++]=a+3;idx[ni++]=a+2};
+D.rect=(x,y,w,h,c,o)=>D.poly4([x,y,x+w,y,x,y+h,x+w,y+h],c,o);
+/* 方形柔影 */
+D.shadow=(x,y,w,h,r,soft,a,c)=>{const q=D.STYLE;soft*=q.shSoft;a=Math.min(.9,a*q.shInk);const ex=soft/w*2,ey=soft/h*2,W=w*(1+ex),H=h*(1+ey);
+  D.spr(null,x,y,W,H,{r,m:1,p1:ex,p2:ey,uv:[-1-ex,-1-ey,1+ex,1+ey],c:c||[.10,.095,.085,a]})};
+D.glow=(x,y,w,h,c,pw,b)=>D.spr(null,x,y,w,h,{m:6,p1:pw||2,uv:[-1,-1,1,1],c,b:b||0});
+/* 紙：f(u,v,o) 給出 3D 位置，自動算法線 */
+const P=new Float32Array(8192*3),O=[0,0,0];
+D.sheet=(t,nx,ny,f,o)=>{o=o||{};
+  const uv=o.uv||[0,0,1,1],n=(nx+1)*(ny+1);use(t,o.b||0,n);
+  const L=o.same?layer+(o.same===true?.04:o.same):++layer,C=o.c||COL,m=o.m||0,p1=o.p1===undefined?1:o.p1,p2=o.p2||0,a=nv,R=o.range||[0,0,1,1];
+  let q=0;for(let j=0;j<=ny;j++)for(let i=0;i<=nx;i++){f(lerp(R[0],R[2],i/nx),lerp(R[1],R[3],j/ny),O);P[q++]=O[0];P[q++]=O[1];P[q++]=O[2]}
+  const W=(nx+1)*3;
+  for(let j=0;j<=ny;j++)for(let i=0;i<=nx;i++){const k=j*W+i*3,x0=i?k-3:k,x1=i<nx?k+3:k,y0=j?k-W:k,y1=j<ny?k+W:k;
+    const ux=P[x1]-P[x0],uy=P[x1+1]-P[x0+1],uz=P[x1+2]-P[x0+2],vx=P[y1]-P[y0],vy=P[y1+1]-P[y0+1],vz=P[y1+2]-P[y0+2];
+    let X=uy*vz-uz*vy,Y=uz*vx-ux*vz,Z=ux*vy-uy*vx;const l=Math.hypot(X,Y,Z)||1;
+    const cc=o.fade?[C[0],C[1],C[2],C[3]*o.fade(i/nx,j/ny)]:C;
+    put(P[k],P[k+1],P[k+2],X/l,Y/l,Z/l,lerp(uv[0],uv[2],i/nx),o.vf?o.vf(j/ny):lerp(uv[1],uv[3],j/ny),cc,m,p1,p2,L)}
+  for(let j=0;j<ny;j++)for(let i=0;i<nx;i++){const k=a+j*(nx+1)+i;idx[ni++]=k;idx[ni++]=k+1;idx[ni++]=k+nx+1;idx[ni++]=k+1;idx[ni++]=k+nx+2;idx[ni++]=k+nx+1}};
+/* 紙的影子：同一張紙的形狀往右下投，邊緣散開 */
+D.sheetShadow=(nx,ny,w,h,f,o)=>{const q=D.STYLE,so=o.soft*q.shSoft,ex=so/w*2,ey=so/h*2;use(null,0,(nx+1)*(ny+1));
+  const L=++layer,a=nv,C=[.10,.095,.085,Math.min(.9,o.a*q.shInk)];
+  for(let j=0;j<=ny;j++)for(let i=0;i<=nx;i++){const u=lerp(-ex/2,1+ex/2,i/nx),v=lerp(-ey/2,1+ey/2,j/ny);
+    f(u,v,O);const z=Math.max(0,O[2]);put(O[0]+(o.dx||0)+z*(o.kx||.35),O[1]+(o.dy||0)+z*(o.ky||.45),0,0,0,1,u*2-1,v*2-1,C,1,ex,ey,L)}
+  for(let j=0;j<ny;j++)for(let i=0;i<nx;i++){const k=a+j*(nx+1)+i;idx[ni++]=k;idx[ni++]=k+1;idx[ni++]=k+nx+1;idx[ni++]=k+1;idx[ni++]=k+nx+2;idx[ni++]=k+nx+1}};
+/* 紙的常用形狀：中心、大小、旋轉、兩軸彎曲、傾斜 */
+D.pose=(x,y,w,h,o)=>{o=o||{};const r=o.r||0,c=Math.cos(r),s=Math.sin(r),bx=o.bx||0,by=o.by||0,rx=Math.cos(o.tx||0),sx=Math.sin(o.tx||0),ry=Math.cos(o.ty||0),sy=Math.sin(o.ty||0),z0=o.z||0;
+  return(u,v,O)=>{let X=(u-.5)*w,Y=(v-.5)*h,Z=bx*(X*X)/(w*w*.25)+by*(Y*Y)/(h*h*.25);
+    let X1=X*ry+Z*sy,Z1=-X*sy+Z*ry,Y1=Y*rx-Z1*sx,Z2=Y*sx+Z1*rx;
+    O[0]=x+X1*c-Y1*s;O[1]=y+X1*s+Y1*c;O[2]=Z2+z0}};
+
+/* ───────── 輸入：一次認一隻手指；兩隻大拇指輪流甩時，新的一下會先把舊的放掉 ───────── */
+const I=D.I={down:false,x:0,y:0,sx:0,sy:0,vx:0,vy:0};
+let hist=[];const clk=()=>performance.now();
+const at=e=>[(e.clientX*V.css)/V.S+V.X0,(e.clientY*V.css)/V.S];
+D.press=(x,y)=>{I.down=true;I.x=I.sx=x;I.y=I.sy=y;I.vx=I.vy=0;hist=[[clk(),x,y]];cur&&cur.down&&cur.down(x,y)};
+D.drag=(x,y)=>{if(!I.down)return;I.x=x;I.y=y;const n=clk();hist.push([n,x,y]);while(hist.length>2&&n-hist[0][0]>80)hist.shift();
+  const h=hist[0],dt=Math.max(.008,(n-h[0])/1000);I.vx=(x-h[1])/dt;I.vy=(y-h[2])/dt;cur&&cur.move&&cur.move()};
+D.release=()=>{if(!I.down)return;I.down=false;if(hist.length&&clk()-hist[hist.length-1][0]>110)I.vx=I.vy=0;cur&&cur.up&&cur.up()};
+function bindInput(el){
+  let id=null;const un=()=>D.snd&&D.snd.unlock();
+  el.addEventListener('pointerdown',e=>{if(e.button>0)return;un();if(id!==null)D.release();id=e.pointerId;try{el.setPointerCapture(id)}catch(_){}const p=at(e);D.press(p[0],p[1])});
+  el.addEventListener('pointermove',e=>{if(e.pointerId!==id)return;const p=at(e);D.drag(p[0],p[1])});
+  const up=e=>{if(e.pointerId!==id)return;id=null;un();const p=at(e);if(e.type==='pointerup'&&Math.hypot(p[0]-I.x,p[1]-I.y)>2)D.drag(p[0],p[1]);D.release()};
+  el.addEventListener('pointerup',up);el.addEventListener('pointercancel',e=>{if(e.pointerId!==id)return;id=null;I.down=false;cur&&cur.cancel&&cur.cancel()});
+  for(const n of['touchend','click'])el.addEventListener(n,un,{passive:true});
+  addEventListener('touchmove',e=>{if(e.cancelable)e.preventDefault()},{passive:false});
+  addEventListener('dblclick',e=>e.preventDefault());addEventListener('gesturestart',e=>e.preventDefault());
+  addEventListener('contextmenu',e=>{if(!(e.target&&e.target.id==='save'))e.preventDefault()});
+  addEventListener('keydown',e=>{const k={ArrowLeft:-1,ArrowRight:1,Space:0,Enter:0}[e.code];if(k===undefined)return;e.preventDefault();if(e.repeat)return;un();cur&&cur.key&&cur.key(k)});
+}
+
+/* ───────── 段落與主迴圈 ───────── */
+let cur=null,last=0,shake=0,slow=0,fast=0,tried=0,frames=0;
+D.now=0;D.dt=.016;D.calls=0;
+D.shake=a=>{if(!D.calm)shake=Math.max(shake,a)};
+D.go=c=>{if(cur&&cur.leave)cur.leave();I.down=false;cur=D.cur=c;cur.t=0;if(cur.enter)cur.enter()};
+const tick=dt=>{D.now+=dt;D.dt=dt;cur.t+=dt;cur.update(dt)};
+/* 停：頁面藏起來、或外面那頁說停。時間和聲音一起停 */
+const why={};D.hold=(k,on)=>{why[k]=on;const was=D.paused;D.paused=!!(why.hide||why.msg);if(was&&!D.paused&&cur&&cur.back)cur.back();D.snd&&D.snd.pause&&D.snd.pause(D.paused)};
+const perf=D.perf={js:0,max:0,q:1};
+function frame(ms){
+  requestAnimationFrame(frame);
+  if(D.paused||document.hidden||gl.isContextLost()){last=ms;return}
+  let raw=(ms-last)/1000;last=ms;const t0=performance.now();
+  if(!D.manual){
+    // 跑不動就降解析度，不降紙張數
+    if(raw>.024)slow++;else slow=Math.max(0,slow-1);
+    if(++frames>90&&slow>70&&quality>.7){quality*=.82;perf.q=quality;slow=frames=fast=0;resize()}
+    // 順回來了就試一次調回去；調回去又慢，就認了
+    if(quality<1&&!tried){fast=raw<.019?fast+raw:Math.max(0,fast-raw*4);if(fast>8){tried=1;quality=perf.q=1;slow=frames=0;resize()}}
+    // 手機頓一下的時候拆成幾小步補回來，時間才不會變慢動作
+    const d=Math.min(raw,.1),n=Math.max(1,Math.ceil(d/.034));for(let i=0;i<n;i++)tick(d/n)}
+  else D.dt=1/60;
+  D.render();if(!perf.first)perf.first=performance.now();const js=performance.now()-t0;perf.js+=(js-perf.js)*.05;perf.max=Math.max(perf.max,js);if(perf.log)perf.log.push(js);
+}
+/* 測試用：不看時鐘，固定一格一格走，不畫 */
+D.step=s=>{D.manual=true;for(let n=Math.max(1,Math.round(s*60));n--;)tick(1/60)};
+D.render=()=>{
+  if(!cur)return;D.calls=0;layer=0;curT=null;curB=-1;
+  let sx=0,sy=0;if(shake>.2){sx=(Math.random()-.5)*shake;sy=(Math.random()-.5)*shake;shake*=Math.exp(-D.dt*13)}else shake=0;
+  gl.viewport(0,0,cv.width,cv.height);gl.clearColor(.93,.915,.875,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  const a=2/(V.X1-V.X0),b=-2/V.H;gl.uniform1f(loc.uG,GR);D.lens(D.cam,sx,sy);
+  cur.draw();flush();
+};
+/* 鏡頭：c={x,y 看的中心, z 放大倍率, sx,sy 晃動}；遊戲不用，影片用 */
+D.lens=(c,sx,sy)=>{flush();const a=2/(V.X1-V.X0),b=-2/V.H,z=c?c.z:1,x=c?c.x:540,y=c?c.y:V.H/2;sx=(sx||0)+(c?c.sx||0:0);sy=(sy||0)+(c?c.sy||0:0);
+  gl.uniform4f(loc.uV,a*z,b*z,(540-x*z)*a-1-V.X0*a+sx*a,1+(V.H/2-y*z)*b+(c?sy*b:sy*a));gl.uniform3f(loc.uE,x,y,1)};
+let rt=0;
+function resize(){if(layout()){texVer++;D.onSize&&D.onSize();cur&&cur.size&&cur.size()}}
+D.start=canvas=>{
+  cv=canvas;const o={antialias:true,alpha:false,depth:true,powerPreference:'high-performance',preserveDrawingBuffer:false};
+  gl=cv.getContext('webgl2',o);gl2=!!gl;if(!gl)gl=cv.getContext('webgl',o);
+  if(!gl)return false;
+  D.gl=gl;D.cv=cv;layout();compile();
+  cv.addEventListener('webglcontextlost',e=>e.preventDefault());
+  cv.addEventListener('webglcontextrestored',()=>{nv=ni=0;compile();texVer++;cur&&cur.size&&cur.size()});
+  addEventListener('resize',()=>{clearTimeout(rt);rt=setTimeout(resize,120)});
+  document.addEventListener('visibilitychange',()=>D.hold('hide',document.hidden));
+  addEventListener('message',e=>{if(e.data==='停')D.hold('msg',true);else if(e.data==='續')D.hold('msg',false)});
+  bindInput(document.getElementById('stage'));
+  requestAnimationFrame(t=>{last=t;frame(t)});return true};
+})();
+</script>
+<script>
+/* 由 工具/烤字.py 產生。M/B=內文字 K=點陣大字 m/b=等寬數字 H=手寫。每字：[寬,[左,上,右,下],外框] */
+D1.GLYPH={"K":{"本":[1000,[27,-846,969,87],"M563 -203V-532H567C611 -410 670 -297 741 -203ZM253 -203C325 -297 386 -410 430 -532H437V-203ZM940 -532V-653H563V-846H437V-653H62V-532H307C245 -381 143 -238 27 -158C55 -136 93 -91 114 -61C154 -93 192 -129 227 -171V-82H437V87H563V-82H769V-169C802 -129 837 -95 875 -66C896 -99 938 -146 969 -170C852 -249 751 -386 688 -532Z"],"期":[1000,[25,-835,935,90],"M230 -322H354V-254H230ZM354 -625V-567H230V-625ZM230 -476H354V-413H230ZM524 -254H463V-625H531V-729H463V-835H354V-729H230V-835H123V-729H45V-625H123V-254H33V-150H524ZM157 -143C129 -83 77 -20 25 19C52 35 98 69 120 90C174 41 233 -37 268 -110ZM675 -350C676 -381 676 -410 676 -436V-473H820V-350ZM820 -695V-578H676V-695ZM935 -803H565V-436C565 -306 560 -137 502 -12C477 -53 430 -108 394 -148L304 -99C343 -53 391 13 411 52L494 5C491 11 487 16 484 22C510 32 559 68 578 89C632 -1 657 -126 668 -244H820V-47C820 -31 815 -26 800 -26C786 -26 738 -25 695 -28C710 2 725 54 729 85C803 86 854 83 889 64C924 45 935 14 935 -45Z"],"張":[1000,[60,-806,974,89],"M173 -361C175 -399 176 -440 177 -481H355V-804H60V-698H246V-587H75C76 -480 70 -345 62 -259H246C238 -117 228 -57 213 -41C203 -31 193 -29 177 -29C157 -29 117 -30 73 -34C94 -2 107 46 109 83C157 85 203 84 231 80C264 75 285 66 306 39C335 6 346 -90 358 -315C359 -330 360 -361 360 -361ZM859 -286C833 -258 792 -221 753 -193C727 -226 704 -260 687 -296H952V-397H551V-448H897V-531H551V-582H896V-665H551V-713H936V-806H435V-397H374V-296H418V-88C418 -44 393 -19 374 -6C390 16 416 63 424 89C445 73 478 57 665 -2C660 -26 658 -69 658 -99L529 -62V-296H579C646 -136 755 4 894 76C912 46 948 2 974 -21C916 -46 862 -83 814 -128C855 -151 902 -182 947 -212Z"],"最":[1000,[43,-817,964,87],"M267 -734H731V-495H851V-817H153V-495H267ZM698 -695H300V-625H698ZM300 -512H695V-586H300ZM777 -249C758 -212 734 -178 706 -148C677 -178 653 -212 635 -249ZM240 -132H371V-90C326 -86 282 -83 240 -79ZM371 -377V-338H240V-377ZM240 -255H371V-214H240ZM848 -344 828 -340H506V-249H602L536 -231C560 -175 591 -125 628 -81C585 -51 537 -28 485 -11V-377H946V-471H54V-377H132V-71C100 -69 70 -67 43 -65L54 36C142 27 256 15 371 3V87H485V3C505 26 528 60 540 84C601 62 658 32 709 -5C762 35 823 65 894 86C909 58 940 15 964 -7C899 -23 841 -47 791 -79C848 -142 893 -220 921 -316Z"],"佳":[1000,[23,-847,967,87],"M577 -521H331V-409H949V-521H698V-625H904V-736H698V-847H577V-736H377V-625H577ZM243 -843C195 -700 111 -559 23 -469C43 -440 76 -375 87 -347C106 -368 126 -391 145 -417V87H263V-603C299 -670 330 -740 355 -808ZM698 -59V-179H924V-292H698V-380H577V-292H357V-179H577V-59H302V55H967V-59Z"],"新":[1000,[29,-856,965,85],"M117 -220C96 -158 63 -90 29 -43C51 -30 89 -4 107 11C142 -40 183 -122 208 -194ZM352 -651C342 -614 324 -563 309 -527H165L237 -547C232 -575 219 -618 204 -651ZM503 -252V-352H348V-429H519V-527H415C430 -558 445 -597 460 -635L379 -651H504V-748H361C349 -782 331 -823 316 -856L197 -827C207 -803 218 -775 227 -748H56V-651H191L109 -631C121 -600 133 -557 138 -527H41V-429H233V-352H47V-252H233V80H348V-252ZM965 -518H663V-675C761 -693 865 -717 947 -750L856 -837C783 -803 662 -772 553 -752V-396C553 -304 550 -196 522 -100C505 -138 474 -191 447 -231L369 -189C397 -143 431 -79 447 -39L518 -83C507 -48 492 -15 473 14C498 26 545 64 565 85C650 -43 663 -249 663 -396V-408H756V83H872V-408H965Z"],"紀":[1000,[32,-855,966,72],"M458 -271C445 -323 412 -410 381 -474L294 -440C303 -419 313 -395 322 -370L221 -357C299 -443 375 -547 434 -650L334 -714C312 -668 285 -622 259 -579L187 -573C239 -643 289 -729 327 -810L219 -855C181 -748 115 -637 93 -609C73 -579 54 -560 34 -554C47 -527 64 -474 70 -452C85 -460 109 -465 188 -475C160 -437 136 -409 124 -395C90 -358 67 -335 40 -328C53 -299 72 -243 78 -221C102 -234 139 -243 354 -277C358 -260 361 -245 364 -231ZM76 -190C69 -109 56 -20 32 38C58 44 106 60 127 72C150 12 168 -84 175 -174ZM196 -177C207 -105 219 -11 220 50L320 25C316 -37 304 -129 290 -201ZM314 -201C335 -139 360 -59 368 -6L462 -40C450 -92 426 -170 403 -229ZM662 -40C617 -40 610 -47 610 -91V-368H789V-313H911V-797H466V-674H789V-485H485V-90C485 34 524 70 646 70H807C922 70 954 17 966 -153C934 -161 882 -183 855 -204C849 -67 842 -40 797 -40Z"],"錄":[1000,[20,-851,975,87],"M153 -596C183 -631 211 -668 235 -706C272 -670 311 -631 342 -596ZM568 -188C503 -147 439 -105 391 -78L390 -100L276 -82V-323H391V-424H276V-497H346V-592C359 -578 369 -564 378 -553L445 -631C410 -671 341 -737 284 -790C289 -799 294 -809 298 -818L209 -851C167 -760 92 -672 20 -615C33 -587 53 -523 56 -498C72 -512 89 -527 105 -543V-497H180V-424H46V-323H180V-69C124 -60 71 -53 30 -47L53 60C150 41 277 18 396 -7L393 -52L439 18C490 -18 549 -62 602 -102ZM45 -276C59 -222 73 -150 78 -103L159 -126C153 -171 137 -242 122 -296ZM361 -117C374 -158 391 -226 408 -283L331 -302C326 -252 311 -180 299 -134ZM414 -313C448 -273 492 -219 511 -184L594 -247C572 -281 527 -332 491 -368ZM584 -618 598 -674H761L750 -618ZM963 -379V-483H832C852 -571 873 -671 885 -757L804 -768L786 -764H621C627 -789 633 -814 638 -836L527 -847C507 -744 472 -611 446 -528H731L721 -483H406V-379H622V-27C622 -16 619 -13 607 -13C596 -13 561 -13 528 -14C543 15 557 58 561 87C617 88 660 85 690 69C723 52 731 25 731 -25V-379ZM827 -181C864 -212 913 -259 954 -303L875 -369C847 -329 796 -272 763 -241ZM739 -117C795 -76 873 -17 908 19L975 -60C936 -95 857 -150 802 -187Z"],"中":[1000,[90,-847,912,87],"M561 -342V-557H787V-342ZM210 -342V-557H435V-342ZM561 -674V-847H435V-674H90V-170H210V-225H435V87H561V-225H787V-175H912V-674Z"],"了":[1000,[95,-784,911,88],"M815 -784 789 -777H95V-660H672C606 -601 520 -537 442 -496V-53C442 -36 434 -30 412 -30C390 -30 308 -29 237 -32C256 0 279 53 285 88C381 89 452 86 502 68C551 50 567 18 567 -50V-436C692 -510 819 -616 911 -714Z"],"往":[1000,[25,-851,962,88],"M229 -845C191 -779 110 -698 37 -650C56 -625 84 -576 98 -549C186 -610 281 -709 342 -802ZM157 88H279V-460C310 -501 337 -543 360 -584L255 -626C201 -530 108 -431 25 -369C43 -340 73 -273 82 -246C107 -267 132 -291 157 -316ZM717 -55V-259H906V-372H717V-548H936V-661H637L734 -696C720 -739 685 -804 655 -851L545 -814C573 -766 603 -703 615 -661H360V-548H593V-372H394V-259H593V-55H330V58H962V-55Z"],"右":[1000,[24,-847,942,88],"M748 -285V-82H377V-285ZM942 -560V-677H469C484 -726 497 -775 509 -824L384 -847C373 -791 359 -733 341 -677H59V-560H300C239 -416 151 -284 24 -198C48 -174 86 -131 103 -103C162 -145 213 -195 258 -251V88H377V33H748V83H874V-400H356C384 -451 408 -505 429 -560Z"],"沒":[1000,[32,-847,978,86],"M788 -653C782 -577 773 -541 761 -529C751 -521 742 -519 726 -519C706 -519 661 -520 616 -525C636 -494 649 -449 651 -415C704 -414 752 -414 781 -417C815 -421 840 -429 861 -453C888 -483 901 -555 911 -716C913 -732 914 -760 914 -760H588C593 -784 597 -808 601 -833L478 -847C458 -682 406 -544 304 -464C333 -448 386 -409 407 -389C476 -453 527 -544 561 -653ZM343 -740C302 -775 219 -819 155 -843L90 -755C154 -727 236 -679 273 -643ZM283 -475C242 -509 157 -551 94 -575L32 -486C96 -458 178 -412 217 -377ZM246 -318C188 -203 116 -79 65 -4L167 74C225 -22 285 -136 335 -241ZM753 -278C726 -233 692 -194 650 -161C607 -196 570 -235 543 -278ZM838 -388 817 -384H373V-278H508L431 -252C464 -194 504 -143 551 -98C478 -61 392 -36 299 -21C321 5 347 54 358 86C467 63 565 30 650 -20C722 27 805 62 900 85C917 52 951 3 978 -22C895 -38 820 -63 754 -96C826 -162 882 -247 917 -356Z"],"左":[1000,[21,-846,956,66],"M673 -49V-298H920V-412H374C392 -462 406 -514 420 -565H940V-680H447C458 -730 467 -781 476 -831L352 -846C344 -792 335 -736 323 -680H61V-565H297C245 -368 161 -180 21 -59C45 -35 81 9 99 36C214 -68 297 -207 355 -360V-298H550V-49H246V66H956V-49Z"],"再":[1000,[32,-793,968,88],"M556 -251V-332H735V-251ZM264 -332H437V-251H264ZM437 -511V-433H264V-511ZM735 -511V-433H556V-511ZM968 -251H854V-618H556V-684H928V-793H73V-684H437V-618H146V-251H32V-141H146V88H264V-141H735V-44C735 -27 729 -22 711 -22C693 -22 629 -21 574 -24C591 6 609 56 615 88C699 88 759 87 799 68C841 50 854 18 854 -42V-141H968Z"],"對":[1000,[41,-846,953,85],"M375 -536C362 -497 339 -448 320 -413H213L272 -447C262 -473 238 -507 214 -536ZM352 -154H502V-250H352V-317H515V-413H427C445 -444 464 -478 481 -512L413 -536H543V-634H413V-663L446 -642C478 -671 520 -714 560 -757L467 -808C455 -785 434 -757 413 -730V-846H318V-634H272V-846H179V-739C161 -764 138 -791 118 -812L46 -765C78 -729 114 -679 128 -645L179 -681V-634H43V-536H168L117 -508C140 -480 166 -443 181 -413H73V-317H242V-250H92V-154H242V-79C167 -71 97 -65 41 -60L56 48C188 34 374 14 546 -8L544 -111C480 -104 415 -97 352 -90ZM953 -595H877V-845H762V-595H547V-484H762V-48C762 -31 756 -26 739 -26C723 -26 673 -26 622 -28C638 3 656 54 662 85C740 86 793 82 828 62C865 43 877 13 877 -48V-484H953ZM735 -206C727 -267 693 -358 656 -428L558 -395C593 -322 624 -228 630 -169Z"],"一":[1000,[41,-454,961,-325],"M41 -454V-325H961V-454Z"],"次":[1000,[45,-846,972,92],"M802 -571C785 -510 762 -446 743 -404C772 -393 821 -369 845 -355C881 -432 923 -539 949 -645L862 -696L839 -689H538C551 -733 562 -778 572 -824L440 -846C411 -685 352 -525 269 -432C301 -417 362 -383 388 -363C428 -419 466 -490 497 -571ZM340 -703H65V-588H340ZM362 -303H45V-184H362ZM672 -450V-545H544V-453C544 -324 516 -129 248 -6C277 17 320 63 338 92C503 13 588 -95 630 -202C684 -72 765 25 893 82C909 50 945 0 972 -24C801 -88 714 -237 672 -428Z"],"存":[1000,[21,-848,960,87],"M945 -604V-718H459C471 -752 483 -784 493 -818L369 -848C358 -805 344 -762 328 -718H57V-604H277C216 -484 129 -375 21 -304C39 -274 65 -221 78 -190C111 -213 142 -237 171 -263V85H291V-398C338 -463 378 -532 412 -604ZM960 -275H723V-313C789 -359 856 -418 907 -472L832 -533L807 -526H427V-419H698C667 -391 634 -364 603 -345V-275H349V-164H603V-42C603 -29 598 -25 581 -24C565 -24 506 -24 456 -27C471 7 485 53 489 87C569 88 628 86 670 70C713 52 723 21 723 -39V-164H960Z"],"圖":[1000,[74,-814,930,86],"M459 -256H531V-224H459ZM396 -174H599V-307H396ZM355 -336H637V-145H355ZM264 -79H733V-401H264ZM393 -624H598V-584H393ZM546 -495V-525H698V-684H299V-525H446V-495H218V-430H784V-495ZM184 -46V-716H814V-46ZM74 -814V86H184V51H814V86H930V-814Z"],"合":[1000,[31,-852,978,86],"M705 -226V-68H309V-226ZM187 86H309V42H705V82H832V-331H187ZM344 -526C403 -569 458 -616 509 -669C568 -611 626 -565 683 -526ZM509 -852C404 -696 215 -575 31 -502C64 -472 99 -427 118 -393C163 -414 208 -439 252 -466V-417H752V-482C799 -455 848 -431 896 -408C912 -445 947 -489 978 -517C843 -566 710 -634 582 -753C593 -767 604 -782 615 -797Z"],"計":[1000,[59,-851,960,87],"M480 -682H270L335 -718C319 -755 289 -810 262 -851L169 -808C191 -770 218 -720 234 -682H59V-588H480ZM438 -453V-543H103V-453ZM437 -409H103V-319H437ZM337 -176V-64H207V-176ZM440 -271H107V74H207V32H440ZM960 -515H775V-829H651V-515H476V-398H651V87H775V-398H960Z"],"差":[1000,[25,-848,944,86],"M648 -163H860V-265H351V-163H526V-38H255V65H929V-38H648ZM559 -423V-476H855V-574H559V-627H908V-730H728C747 -755 768 -785 789 -817L659 -848C647 -814 623 -764 602 -730H390L397 -733C385 -765 357 -812 329 -845L226 -805C243 -783 259 -755 272 -730H98V-627H437V-574H150V-476H437V-423H55V-319H236C200 -180 130 -65 25 4C54 22 105 64 126 86C240 -2 321 -142 365 -319H944V-423Z"],"號":[1000,[34,-847,979,90],"M295 -608H163V-726H295ZM384 -810H79V-525H384ZM194 -300C198 -322 203 -344 207 -367H405V-470H34V-367H108C97 -311 84 -253 72 -208H265C257 -93 247 -45 235 -30C226 -21 217 -19 203 -20C186 -20 153 -20 117 -24C134 3 144 43 145 73C187 75 228 75 251 72C280 68 300 60 318 37C345 8 357 -71 369 -259C370 -273 371 -300 371 -300ZM589 -273C584 -142 572 -47 484 12C507 28 535 65 547 90C659 15 681 -109 687 -273ZM757 -391C736 -391 734 -402 734 -427V-433L836 -442L828 -520L734 -511V-561H864C860 -528 855 -495 851 -472L938 -451C952 -499 966 -576 977 -643L903 -658L887 -655H743V-699H934V-793H743V-847H630V-655H436V-398C436 -271 430 -97 355 25C379 36 424 69 443 87C525 -46 539 -254 539 -397V-561H635V-502L555 -495L565 -417L635 -423C636 -345 654 -306 737 -306H842C868 -306 899 -308 915 -314C911 -340 909 -369 907 -398C892 -393 857 -391 837 -391ZM854 -34C849 -34 843 -36 840 -40C837 -42 836 -48 836 -54V-274H739V-44C739 13 743 29 760 47C776 63 801 70 826 70H879C898 70 920 65 934 56C949 45 959 32 967 11C972 -9 977 -58 979 -105C953 -113 917 -133 899 -150C899 -108 897 -73 895 -58C894 -49 891 -42 887 -38C884 -35 878 -34 871 -34Z"],"獎":[1000,[31,-851,970,93],"M255 -459V-275H363V-845H255V-696H180V-822H81V-606H255V-551H42V-459H98C97 -422 86 -352 32 -310C59 -299 102 -275 122 -259C188 -314 202 -412 202 -459ZM519 -531C595 -545 665 -565 727 -593V-531ZM790 -733C769 -711 743 -692 714 -675C695 -694 674 -715 652 -733ZM966 -116V-214H800L823 -237C805 -256 775 -279 745 -299C766 -301 784 -304 798 -310C831 -324 840 -345 840 -392V-454H953V-531H840V-595H731C816 -634 886 -689 930 -769L869 -800L850 -797H711C726 -808 740 -819 754 -831L657 -851C604 -812 514 -777 394 -753C413 -739 441 -707 453 -686C492 -697 528 -709 561 -721C591 -697 621 -668 643 -643C569 -614 483 -596 393 -587C406 -573 422 -551 432 -531H393V-454H492L451 -423C488 -399 530 -361 549 -335L627 -394C613 -413 587 -434 561 -454H727V-396C727 -386 724 -383 713 -382C702 -382 665 -382 633 -384C645 -358 658 -325 662 -298H700L664 -264C685 -250 709 -232 730 -214H556C557 -222 557 -229 557 -237V-307H439V-241C439 -232 438 -223 437 -214H36V-116H370C313 -71 211 -30 31 -3C53 23 83 65 97 93C363 50 480 -32 527 -116H557L526 -66C651 -23 829 45 916 88L970 -5C899 -36 778 -80 671 -116ZM574 -687C516 -683 467 -679 425 -676L435 -616C480 -621 526 -626 575 -631Z"],"想":[1000,[26,-846,972,67],"M616 -412H800V-352H616ZM616 -557H800V-499H616ZM616 -703H800V-645H616ZM406 -220C451 -178 510 -117 538 -81L624 -153C600 -181 557 -223 518 -259H914V-797H508V-268L488 -286ZM215 -247H328V-456C364 -423 401 -387 424 -362L486 -457C463 -476 368 -544 328 -567V-604H469V-705H328V-846H215V-705H51V-604H196C157 -517 92 -430 26 -381C50 -362 85 -325 102 -299C143 -335 181 -385 215 -444ZM142 32C177 -26 206 -115 226 -186L120 -228C103 -157 69 -75 33 -22ZM444 -38C390 -38 380 -42 380 -72V-207H262V-70C262 34 297 67 433 67H613C723 67 756 32 771 -111C738 -117 688 -134 664 -153C658 -52 651 -38 604 -38ZM743 -193C782 -126 837 -38 861 15L972 -42C945 -94 887 -179 847 -241Z"],"太":[1000,[29,-846,978,87],"M951 -475V-598H554C562 -685 563 -769 564 -846H433C432 -770 433 -685 425 -598H59V-475H408C371 -294 275 -120 29 -14C63 12 99 56 118 87C220 40 299 -20 360 -87C416 -31 480 38 509 84L615 7C580 -44 500 -120 440 -173L412 -154C459 -222 490 -295 513 -371C590 -164 705 -4 889 87C907 53 948 1 978 -24C791 -105 668 -273 602 -475Z"],"多":[1000,[55,-850,940,88],"M774 -311C738 -257 692 -212 636 -175C600 -208 540 -247 486 -277C505 -288 522 -299 539 -311ZM634 -674C596 -632 550 -594 496 -561C463 -589 408 -622 358 -648C371 -657 383 -665 395 -674ZM860 -415 840 -410H661C683 -431 704 -453 723 -476L603 -504C688 -566 760 -641 809 -733L733 -777L713 -772H513C530 -789 546 -806 561 -823L432 -850C363 -768 240 -684 63 -628C89 -608 126 -567 143 -540C184 -556 222 -573 258 -592C304 -567 355 -534 392 -506C289 -459 172 -426 55 -407C76 -381 99 -335 110 -305C276 -338 440 -396 574 -484C494 -397 358 -311 166 -253C191 -233 225 -189 239 -161C290 -179 338 -199 382 -221C432 -191 491 -150 529 -116C417 -66 283 -36 139 -21C157 7 180 55 189 88C532 41 819 -77 940 -374Z"],"媽":[1000,[24,-840,950,89],"M261 -545C259 -462 250 -364 215 -266C195 -287 173 -306 153 -326C167 -390 181 -463 193 -538ZM365 -104C347 -128 322 -157 294 -188C346 -315 357 -448 359 -556L387 -559V-650L359 -648V-707H261V-643L209 -640C218 -707 226 -775 231 -836L130 -840C126 -777 119 -706 109 -635C80 -634 54 -633 30 -632L41 -523L93 -528C79 -440 62 -357 45 -293C83 -255 128 -210 171 -166C136 -104 88 -47 24 6C48 21 83 57 99 79C160 28 206 -28 242 -85C264 -60 283 -36 298 -15ZM432 36C458 -21 478 -115 491 -188L402 -218C391 -147 368 -59 339 -2ZM504 -177C514 -119 520 -43 517 7L603 -7C603 -56 597 -130 585 -188ZM608 -182C625 -135 641 -72 645 -31L724 -54C718 -94 701 -156 684 -203ZM825 -113C815 -144 792 -191 768 -226L705 -201C728 -166 750 -116 759 -84ZM514 -411H642V-349H514ZM642 -709V-654H514V-709ZM642 -503H514V-561H642ZM754 -349V-411H907V-503H754V-561H906V-654H754V-709H936V-811H406V-247H838C831 -98 823 -38 808 -22C799 -12 792 -10 778 -10C763 -10 730 -10 695 -14C710 14 722 57 724 88C768 89 808 89 833 85C862 81 883 73 901 48C927 16 939 -76 949 -306C950 -320 950 -349 950 -349Z"],"幫":[1000,[55,-846,952,87],"M277 -274H732V-244H277ZM277 -364H732V-334H277ZM898 -150H556V-182H842V-426H553C562 -440 571 -456 582 -473L509 -487L510 -540C452 -536 394 -533 337 -529V-559H481V-619H337V-648H501V-707H337V-738H472V-795H337V-846H227V-795H98V-738H227V-707H60V-648H227V-619H83V-559H227V-523C162 -520 103 -517 55 -515L61 -444C169 -450 317 -461 463 -472C459 -457 453 -441 447 -426H171V-182H439V-150H118V70H233V-68H439V87H556V-68H781V-28C781 -16 777 -13 763 -12C750 -12 702 -12 659 -14C673 10 690 44 697 71C763 71 814 71 850 58C887 45 898 22 898 -27ZM858 -767V-846H749V-767H508V-681H611L539 -644C569 -608 603 -559 617 -527L699 -571C683 -602 649 -647 617 -681H749V-543C749 -532 746 -528 733 -528C722 -528 681 -528 646 -529C658 -507 676 -471 683 -446C743 -446 784 -447 817 -460C849 -474 858 -494 858 -540V-681H952V-767Z"],"你":[1000,[12,-843,968,88],"M239 -843C189 -701 102 -559 12 -469C32 -440 65 -375 76 -345C98 -369 121 -396 143 -426V85H257V-603C294 -669 326 -739 352 -808ZM424 -402C401 -291 359 -178 302 -108C331 -93 381 -63 404 -44C460 -125 511 -251 540 -378ZM840 -558C835 -514 829 -472 824 -441L925 -424C939 -482 956 -575 968 -656L884 -672L865 -668H521C539 -717 555 -766 568 -817L452 -843C418 -706 358 -568 282 -483C309 -465 357 -426 378 -405C411 -447 444 -500 472 -558H588V-48C588 -35 583 -31 570 -31C556 -31 514 -31 472 -32C490 0 508 53 513 88C577 88 625 83 660 64C696 44 706 11 706 -46V-558ZM742 -376C790 -273 832 -136 843 -47L957 -86C943 -176 900 -309 848 -412Z"],"到":[1000,[53,-835,929,72],"M382 -229H562V-332H382V-421H269V-332H87V-229H269V-93C188 -80 113 -68 53 -60L79 50C215 26 404 -8 579 -42L573 -144C510 -134 445 -123 382 -112ZM232 -545C263 -588 294 -638 319 -686H439L355 -637C374 -612 394 -584 413 -555ZM63 -686H190C166 -634 139 -589 128 -574C113 -552 97 -536 82 -532C94 -501 113 -448 120 -424C149 -436 192 -441 468 -464C477 -446 485 -429 491 -414L581 -473C556 -532 494 -621 442 -686H583V-788H63ZM732 -754H622V-150H732ZM813 -835V-63C813 -46 807 -40 790 -40C773 -40 719 -40 666 -42C682 -10 701 41 706 72C784 72 841 68 879 50C917 31 929 1 929 -62V-835Z"],"手":[1000,[44,-849,958,85],"M958 -335H563V-452H899V-566H563V-697C673 -710 778 -727 867 -750L781 -849C617 -806 343 -779 102 -769C114 -743 129 -695 132 -664C230 -668 335 -674 439 -683V-566H112V-452H439V-335H44V-219H439V-58C439 -38 430 -31 407 -30C385 -30 301 -30 227 -33C246 -1 269 51 276 85C378 86 450 83 498 65C545 46 563 15 563 -56V-219H958Z"],"滑":[1000,[37,-834,953,95],"M338 -717C299 -750 218 -800 164 -834L91 -755C145 -717 225 -661 261 -627ZM277 -452C237 -482 159 -526 106 -555L37 -473C91 -439 168 -391 205 -360ZM217 -309C172 -198 114 -79 72 -5L180 64C226 -28 273 -137 312 -238ZM839 -408H395V-455H839ZM698 -177 730 -244C683 -265 596 -286 529 -293L492 -222C553 -213 631 -192 680 -173C604 -157 532 -141 477 -131C485 -183 487 -236 487 -280V-317H745V-187ZM488 -722H742V-676H563V-546H488ZM658 -546V-604H742V-546ZM953 -546H853V-812H381V-546H287V-359H376V-282C376 -190 368 -61 298 33C325 44 374 76 395 95C435 40 459 -32 472 -103L496 -39C568 -55 657 -78 745 -100V-20C745 -7 740 -3 728 -3C715 -3 670 -3 631 -5C645 21 658 60 663 88C730 88 779 88 812 72C847 57 858 32 858 -18V-359H953Z"],"掉":[1000,[31,-847,964,87],"M350 -425C321 -418 292 -409 263 -401V-552H356V-662H263V-846H145V-662H38V-552H145V-369C102 -358 64 -350 31 -342L59 -228L145 -253V-45C145 -32 140 -27 126 -27C113 -27 71 -27 33 -28C47 3 62 51 67 81C137 82 185 78 219 60C253 41 263 13 263 -45V-286C297 -296 329 -307 362 -317ZM491 -381H799V-320H491ZM491 -526H799V-465H491ZM964 -168H704V-231H916V-615H704V-676H947V-776H704V-847H586V-615H379V-231H586V-168H331V-64H586V87H704V-64H964Z"],"好":[1000,[31,-845,967,89],"M302 -534C299 -456 287 -365 252 -275C227 -297 201 -319 176 -340C189 -397 201 -462 213 -528ZM466 -545V-652L414 -649V-706H303V-643L231 -639C242 -708 250 -776 256 -840L138 -845C134 -778 126 -706 116 -634C86 -633 57 -632 31 -631L42 -518L98 -522C84 -440 67 -364 51 -304C96 -264 149 -216 200 -169C161 -106 106 -47 31 6C58 25 97 64 115 89C189 35 243 -24 285 -87C326 -46 362 -7 387 25L465 -74C436 -109 392 -150 344 -195C396 -314 410 -438 413 -541ZM967 -436H767V-511C838 -577 904 -661 951 -734L871 -792L843 -786H472V-678H765C730 -626 686 -570 643 -532V-436H433V-323H643V-44C643 -29 638 -25 621 -25C605 -25 547 -25 497 -26C514 5 531 54 537 87C615 88 672 85 712 68C754 49 767 19 767 -42V-323H967Z"]},"B":{"最":[1000,[38,-830,971,95],"M281 -730H715V-496H863V-830H141V-496H281ZM690 -704H307V-621H690ZM307 -508H686V-595H307ZM758 -236C744 -210 726 -185 707 -162C686 -185 668 -210 654 -236ZM255 -85V-121H358V-92ZM358 -368V-344H255V-368ZM255 -246H358V-219H255ZM844 -349 820 -345H515V-236H608L532 -215C555 -166 582 -121 614 -82C579 -58 539 -39 497 -25V-368H952V-482H47V-368H123V-76C92 -74 64 -72 38 -71L51 50C138 42 248 32 358 21V95H497V-2C520 27 545 66 558 93C615 71 667 45 713 11C763 47 820 75 886 94C904 60 942 7 971 -19C912 -32 858 -53 812 -79C866 -143 907 -221 933 -316Z"],"佳":[1000,[11,-855,975,94],"M568 -537H332V-400H958V-537H716V-620H913V-755H716V-855H568V-755H377V-620H568ZM228 -851C180 -713 97 -575 11 -488C35 -452 73 -371 86 -336C101 -352 115 -368 130 -386V94H274V-609C309 -675 339 -743 364 -808ZM716 -74V-167H934V-304H716V-377H568V-304H357V-167H568V-74H304V66H975V-74Z"],"中":[1000,[83,-855,921,95],"M575 -354V-541H768V-354ZM229 -354V-541H421V-354ZM575 -684V-855H421V-684H83V-159H229V-211H421V95H575V-211H768V-164H921V-684Z"],"獎":[1000,[20,-861,978,103],"M244 -453V-276H375V-852H244V-714H188V-828H68V-605H244V-564H32V-453H80C77 -417 66 -354 20 -317C51 -304 105 -275 129 -257C191 -309 205 -406 207 -453ZM574 -540C626 -551 675 -565 720 -583V-540ZM778 -730C761 -714 741 -700 720 -688C706 -702 691 -716 675 -730ZM974 -102V-220H819L843 -244C826 -261 797 -283 769 -303C784 -305 797 -309 810 -314C847 -330 857 -355 857 -409V-449H963V-540H857V-599H757C838 -638 903 -692 946 -772L871 -809L849 -805H736C749 -814 762 -824 774 -835L659 -861C607 -824 518 -794 399 -774C422 -757 455 -719 469 -694C502 -702 532 -711 561 -721C588 -699 615 -673 636 -649C568 -624 488 -608 403 -600C417 -585 434 -562 447 -540H400V-449H488L449 -420C483 -396 524 -359 541 -333L635 -405C624 -418 608 -434 589 -449H720V-414C720 -404 716 -402 706 -401C696 -401 661 -401 636 -403C650 -373 666 -332 671 -299H709L671 -263C688 -250 708 -235 727 -220H570V-310H426V-240C426 -234 426 -227 425 -220H28V-102H330C269 -67 173 -35 22 -14C50 17 86 70 103 103C364 63 483 -18 534 -102H556L524 -49C646 -8 827 57 914 97L978 -16C919 -40 823 -73 731 -102ZM572 -699C519 -695 476 -691 436 -688L447 -619C490 -624 530 -629 574 -635Z"],"想":[1000,[18,-854,987,75],"M637 -407H785V-367H637ZM637 -550H785V-511H637ZM637 -693H785V-655H637ZM401 -211C444 -170 504 -111 531 -75L636 -165C615 -190 578 -224 543 -255H924V-806H505V-288L500 -292ZM199 -242H337V-428C367 -400 396 -371 416 -348L492 -464C468 -482 376 -545 337 -568V-594H468V-716H337V-854H199V-716H44V-594H178C139 -515 80 -436 18 -390C47 -367 90 -320 111 -289C142 -318 172 -356 199 -399ZM155 38C188 -21 216 -111 235 -185L105 -235C88 -162 56 -82 21 -27ZM987 -47C958 -100 898 -185 857 -246L730 -186L771 -118C733 -128 679 -147 652 -167C646 -67 639 -53 594 -53H455C402 -53 393 -56 393 -87V-210H249V-85C249 35 287 75 439 75H605C723 75 763 39 781 -103C809 -57 836 -10 851 23Z"],"太":[1000,[19,-855,985,98],"M958 -463V-613H568C575 -696 576 -778 577 -855H417C416 -778 417 -696 411 -613H53V-463H390C351 -292 257 -132 19 -29C61 3 106 56 128 96C223 51 297 -4 356 -65C406 -11 464 54 489 98L620 4C586 -47 511 -120 456 -171L426 -150C465 -207 494 -268 515 -332C591 -142 701 5 876 94C900 52 949 -11 985 -42C804 -121 687 -277 621 -463Z"],"多":[1000,[46,-859,945,95],"M740 -292C711 -251 674 -216 631 -186C600 -214 548 -247 504 -273C514 -279 524 -285 534 -292ZM607 -667C574 -634 534 -604 490 -577C462 -600 416 -628 373 -651C381 -656 389 -661 397 -667ZM848 -418 823 -412H681C701 -432 720 -453 739 -475L614 -504C701 -565 773 -642 823 -737L729 -791L706 -785H538C550 -798 563 -811 575 -825L418 -859C350 -778 230 -699 54 -645C85 -622 130 -572 150 -538C186 -552 219 -567 251 -582C287 -562 328 -536 358 -512C263 -474 156 -447 46 -431C71 -400 99 -344 112 -308C256 -336 395 -379 514 -442C433 -372 316 -309 159 -263C189 -238 230 -184 247 -150C293 -167 336 -185 377 -204C417 -179 465 -145 499 -116C395 -74 270 -50 134 -37C158 -4 185 56 196 95C550 47 826 -67 945 -369Z"],"媽":[1000,[16,-847,960,97],"M165 -334C177 -395 189 -462 199 -531L250 -537C247 -462 238 -375 210 -289ZM498 -172 500 -183 392 -220C387 -186 379 -149 370 -114C353 -136 330 -163 303 -191C353 -316 366 -445 369 -551L388 -553V-663L369 -662V-714H251V-655L216 -654C224 -718 231 -782 235 -842L112 -847C109 -784 103 -716 95 -648L22 -645L35 -513L78 -518C65 -435 50 -358 35 -297C71 -257 114 -211 155 -166C121 -108 76 -54 16 -5C44 14 87 57 106 84C161 37 205 -14 240 -67C259 -44 275 -23 288 -4L369 -112C358 -72 345 -34 331 -4L442 43C466 -12 485 -98 498 -169C507 -111 512 -37 509 12L612 -4C612 -53 606 -128 594 -186ZM600 -177C615 -129 629 -66 632 -26L727 -53C722 -93 707 -154 690 -201ZM529 -403H638V-361H529ZM638 -698V-664H529V-698ZM638 -514H529V-553H638ZM775 -361V-403H913V-514H775V-553H912V-664H775V-698H944V-822H398V-237H824C822 -190 820 -153 817 -124C808 -154 790 -194 771 -223L697 -194C717 -158 736 -110 743 -78L816 -109C811 -66 805 -44 798 -35C789 -25 781 -22 768 -22C752 -22 724 -23 692 -26C712 7 726 60 728 97C772 98 812 97 837 93C867 88 890 78 912 50C938 16 949 -81 958 -311C959 -327 960 -361 960 -361Z"],"對":[1000,[33,-855,957,93],"M355 -524C342 -489 325 -448 309 -416H215L275 -450C267 -472 248 -499 228 -524ZM360 -138H504V-254H360V-299H513V-416H438C453 -443 468 -473 485 -504L426 -524H539V-642H419V-665L449 -646C481 -672 522 -711 566 -751L454 -814C445 -799 433 -781 419 -764V-854H305V-642H277V-854H165V-769C151 -787 135 -804 120 -819L35 -761C65 -728 98 -681 111 -650L165 -688V-642H39V-524H150L104 -499C124 -474 146 -443 160 -416H67V-299H226V-254H80V-138H226V-88C154 -82 88 -77 33 -73L51 60C186 47 372 29 544 10L542 -116C482 -110 421 -105 360 -99ZM549 -392C581 -319 608 -226 612 -167L740 -212C734 -273 703 -362 668 -432ZM957 -610H892V-855H752V-610H547V-475H752V-64C752 -48 746 -43 730 -43C713 -43 664 -43 617 -45C637 -8 660 55 666 93C743 93 799 88 839 65C880 42 892 5 892 -64V-475H957Z"],"比":[1000,[66,-855,980,83],"M274 -112V-421H479V-563H274V-853H122V-137C122 -86 91 -52 66 -35C88 -10 121 49 132 83C167 63 219 46 496 -18C490 -51 484 -112 484 -154ZM716 -61C683 -61 680 -68 680 -127V-421H912V-563H680V-855H529V-129C529 33 565 81 692 81H813C928 81 965 11 980 -164C939 -173 878 -201 844 -227C837 -96 831 -61 798 -61Z"],"較":[1000,[27,-866,991,97],"M570 -386C607 -442 646 -509 675 -567L587 -596H818L735 -545C764 -499 803 -441 833 -392L758 -411C745 -363 728 -318 706 -277C683 -317 665 -360 651 -406ZM306 -458H284V-501H306ZM306 -321H284V-365H306ZM160 -365H181V-321H160ZM160 -501H181V-458H160ZM986 -410C959 -459 901 -536 858 -596H959V-728H738L789 -752C775 -784 748 -831 724 -866L600 -815C615 -789 632 -756 646 -728H440V-596H532C502 -534 459 -467 419 -419V-600H298V-645H429V-766H298V-854H166V-766H37V-645H166V-600H52V-222H167V-172H27V-50H167V94H298V-50H428V-172H298V-222H419V-401C452 -379 501 -343 524 -320L536 -336C559 -269 587 -208 620 -154C565 -95 497 -47 416 -15C443 10 487 65 504 97C582 61 649 15 705 -41C758 15 821 61 897 94C917 56 960 -1 991 -29C914 -58 849 -101 796 -155C830 -210 858 -271 880 -339Z"],"快":[1000,[10,-855,976,101],"M697 -574H769V-416H695C696 -440 697 -464 697 -488ZM961 -278V-416H911V-708H697V-855H550V-708H389V-577C374 -614 357 -654 341 -687L286 -664V-855H142V-642L57 -654C50 -570 33 -457 10 -389L116 -351C126 -385 135 -428 142 -472V95H286V-537C298 -502 308 -469 313 -443L418 -491C412 -514 402 -543 390 -574H550V-489C550 -465 550 -441 548 -416H348V-278H528C500 -176 436 -78 296 -12C330 15 380 70 400 101C566 4 643 -135 676 -278H769L664 -224C724 -124 808 11 844 92L976 17C935 -61 850 -185 790 -278Z"],"差":[1000,[13,-857,947,94],"M517 -147V-49H266C302 -104 332 -168 356 -237V-147ZM947 -312V-438H573V-471H858V-589H573V-622H912V-746H749C765 -768 783 -793 802 -820L642 -857C632 -824 613 -779 596 -746H402L404 -747C394 -778 369 -822 342 -853L217 -805C229 -788 242 -767 252 -746H92V-622H423V-589H146V-471H423V-438H51V-312H219C183 -180 114 -71 13 -7C48 15 111 67 137 94C183 58 224 13 260 -39V76H936V-49H666V-147H865V-271H367C371 -284 375 -298 378 -312Z"],"一":[1000,[35,-469,967,-310],"M35 -469V-310H967V-469Z"],"號":[1000,[25,-855,991,101],"M280 -621H171V-721H280ZM387 -821H70V-522H387ZM205 -307 214 -356H406V-480H25V-356H94C83 -299 70 -241 57 -197H248C242 -99 234 -56 222 -43C213 -34 204 -32 190 -32C173 -32 140 -33 106 -36C126 -4 138 45 140 81C184 83 226 82 251 78C282 73 304 64 325 39C352 8 363 -75 373 -260C374 -276 375 -307 375 -307ZM555 -552H633V-510L567 -505L579 -411L634 -416C637 -340 661 -301 750 -301H847C873 -301 908 -303 926 -310C921 -342 919 -376 916 -411C901 -406 862 -403 841 -403H776C759 -403 755 -411 753 -426L837 -433L827 -526L753 -520V-552H854C851 -521 848 -492 845 -470L950 -445C963 -498 977 -580 986 -651L897 -669L878 -665H761V-696H947V-809H761V-855H624V-665H430V-404C430 -277 425 -102 353 19C382 32 438 72 460 94C475 69 488 41 499 11C524 34 553 74 566 101C682 20 701 -111 706 -279H588C584 -158 577 -66 504 -5C546 -133 555 -289 555 -403ZM868 -45C865 -45 860 -47 859 -51C857 -53 857 -59 857 -64V-279H739V-48C739 16 743 34 761 54C778 73 805 81 832 81H886C906 81 928 75 942 65C959 53 969 38 977 15C983 -6 989 -54 991 -102C960 -112 916 -136 895 -156C896 -116 894 -82 892 -67C891 -59 889 -53 887 -49C885 -46 881 -45 877 -45Z"],"專":[1000,[41,-855,960,95],"M656 -368 638 -355C646 -351 655 -347 663 -342H570V-368ZM284 -453V-478H427V-453ZM284 -581H427V-557H284ZM722 -581V-557H570V-581ZM722 -453H570V-478H722ZM960 -224H744V-253L799 -255C814 -244 826 -234 837 -224L925 -296C898 -317 859 -343 818 -368H865V-666H570V-690H928V-798H570V-855H427V-798H68V-690H427V-666H148V-368H427V-342C296 -342 177 -342 85 -343L89 -241C227 -242 411 -245 603 -250V-224H41V-111H236L200 -81C252 -42 316 15 344 54L451 -37C433 -59 404 -86 372 -111H603V-45C603 -33 598 -30 582 -29C567 -29 508 -29 467 -31C484 4 502 57 507 95C582 95 640 94 686 76C732 57 744 23 744 -40V-111H960Z"],"業":[1000,[49,-856,953,95],"M315 -105C257 -70 147 -40 49 -27C77 -1 115 47 134 77C236 53 350 -1 417 -59ZM601 -46C679 -10 790 45 844 77L950 2C888 -31 775 -81 701 -112ZM631 -587C619 -567 601 -543 586 -524L624 -513H356L413 -526C406 -543 393 -566 380 -587ZM571 -246V-273H865V-376H571V-404H910V-513H741C757 -526 775 -542 793 -560L683 -587H950V-700H837C859 -732 884 -772 910 -815L757 -850C745 -807 722 -749 701 -709L731 -700H665V-856H528V-700H480V-856H345V-700H273L318 -716C305 -754 274 -812 247 -854L122 -812C141 -778 162 -735 176 -700H54V-587H302L233 -572C242 -555 254 -532 262 -513H95V-404H427V-376H144V-273H427V-246H52V-128H427V95H571V-128H953V-246Z"],"戶":[1000,[20,-855,863,102],"M303 -336C307 -377 309 -417 310 -453H715V-336ZM310 -587V-660C493 -676 689 -703 845 -745L731 -855C592 -815 367 -784 163 -769V-485C163 -335 152 -131 20 3C51 21 111 74 134 102C214 22 258 -89 283 -202H715V-154H863V-587Z"],"人":[1000,[20,-855,985,94],"M401 -855C396 -675 422 -248 20 -25C69 8 116 55 142 94C333 -24 438 -189 495 -353C556 -190 668 -14 878 87C899 46 940 -4 985 -39C639 -193 576 -546 561 -688C566 -752 568 -809 569 -855Z"],"肉":[1000,[76,-852,923,98],"M923 -717H576C580 -760 582 -805 584 -852H430C429 -804 427 -759 424 -717H76V95H222V-575H396C369 -504 318 -446 222 -403C254 -378 293 -328 309 -293C394 -332 452 -382 492 -441C560 -395 633 -339 670 -299L770 -410C721 -456 622 -519 549 -563L552 -575H779V-63C779 -48 774 -44 759 -43C748 -43 719 -43 689 -44L758 -109C714 -154 624 -222 561 -269C572 -301 579 -334 585 -368H435C417 -278 390 -177 225 -113C257 -87 294 -37 310 -2C398 -42 457 -90 498 -144C554 -97 615 -43 647 -5L665 -22C680 16 693 65 696 98C773 98 828 95 870 71C911 48 923 8 923 -60Z"],"機":[1000,[9,-855,984,95],"M336 -362C322 -385 262 -479 240 -507V-538H302V-672H240V-855H117V-672H38V-538H111C90 -436 53 -320 9 -254C27 -216 52 -151 63 -110C83 -146 101 -192 117 -244V95H240V-354C254 -322 267 -290 275 -267ZM794 -230C784 -210 771 -190 757 -172C751 -190 745 -209 739 -230ZM748 -370C758 -361 770 -350 782 -339H716C708 -382 702 -429 696 -480C707 -453 721 -408 726 -389C737 -395 751 -400 793 -408ZM857 -503 824 -499C832 -509 840 -520 848 -531ZM445 -486C454 -497 463 -509 472 -521C474 -511 477 -501 479 -490ZM848 -230H955V-339H877L902 -361C887 -376 861 -397 839 -416L877 -422C881 -408 883 -395 885 -384L970 -412C962 -448 944 -510 927 -555L850 -534C888 -586 924 -646 952 -705L850 -738C843 -719 835 -699 827 -680L799 -678C826 -723 854 -778 873 -829L770 -855C756 -790 725 -724 716 -707C706 -689 694 -676 682 -673C693 -646 709 -599 715 -578C725 -583 741 -588 783 -593C766 -564 752 -541 744 -531C727 -507 712 -491 695 -485C684 -593 677 -715 675 -847H556C558 -795 560 -745 562 -697L473 -726C466 -707 458 -687 450 -668L422 -666C451 -713 481 -771 500 -825L396 -851C382 -783 350 -714 340 -696C330 -677 317 -665 305 -661C317 -635 332 -587 338 -566C348 -571 364 -576 405 -581C388 -552 374 -529 366 -519C349 -494 333 -478 317 -473C327 -447 344 -397 349 -377C363 -385 388 -392 494 -408C496 -397 497 -387 498 -378L585 -404C580 -440 567 -500 553 -546L475 -526C507 -571 538 -620 563 -670C570 -547 581 -436 596 -339H324V-230H374C367 -153 339 -61 240 12C266 27 318 71 337 94C402 42 443 -23 467 -90C491 -68 514 -45 528 -29L614 -115C587 -142 532 -185 494 -216L496 -230H617C630 -174 645 -124 664 -82C616 -47 561 -19 499 1C523 24 558 69 573 94C627 74 677 49 723 18C761 63 807 89 863 94C908 97 955 64 984 -71C962 -84 915 -119 894 -147C887 -78 877 -43 859 -45C846 -47 833 -53 821 -63C861 -104 895 -150 922 -202Z"],"財":[1000,[13,-852,976,97],"M140 -161C115 -95 68 -27 13 15C45 33 103 73 129 97C186 45 244 -41 278 -126ZM324 -631H218V-702H324ZM324 -453H218V-525H324ZM324 -275H218V-348H324ZM976 -620H879V-852H735V-620H489V-486H686C634 -368 555 -253 467 -180V-816H82V-161H385L273 -112C316 -60 361 12 380 60L502 -1C481 -47 436 -112 392 -161H460C490 -135 529 -91 550 -62C620 -124 683 -208 735 -304V-64C735 -49 730 -44 715 -44C700 -44 659 -44 618 -46C639 -8 662 56 668 96C738 96 790 89 828 66C867 42 879 4 879 -63V-486H976Z"],"神":[1000,[8,-857,943,94],"M745 -319V-392H806V-319ZM541 -319V-392H603V-319ZM603 -591V-518H541V-591ZM806 -591V-518H745V-591ZM745 -719V-856H603V-719H410V-320C387 -344 330 -401 296 -432C337 -497 372 -567 397 -640L327 -695L304 -690H246L316 -731C298 -766 265 -818 236 -857L122 -797C143 -765 167 -724 184 -690H37V-560H230C176 -465 95 -379 8 -330C24 -301 49 -220 56 -178C88 -199 119 -224 150 -254V94H282V-271C302 -243 320 -216 333 -193L410 -305V-147H541V-191H603V94H745V-191H806V-158H943V-719Z"],"本":[1000,[16,-855,976,95],"M577 -212V-517C616 -406 664 -301 724 -212ZM269 -212C331 -302 382 -408 421 -522H422V-212ZM947 -522V-670H577V-855H422V-670H55V-522H272C215 -380 124 -246 16 -167C50 -139 98 -85 123 -49C160 -79 194 -114 225 -153V-64H422V95H577V-64H770V-148C798 -113 828 -82 860 -54C886 -95 939 -153 976 -183C870 -261 782 -388 724 -522Z"],"上":[1000,[39,-844,962,45],"M547 -102V-421H891V-568H547V-844H390V-102H39V45H962V-102Z"],"期":[1000,[12,-844,943,98],"M692 -363C693 -391 693 -418 693 -443V-462H803V-363ZM803 -682V-589H693V-682ZM241 -315H334V-267H241ZM334 -620V-578H241V-620ZM241 -469H334V-424H241ZM943 -813H557V-443C557 -317 553 -153 503 -30C478 -65 441 -107 410 -141H521V-267H467V-620H532V-746H467V-844H334V-746H241V-844H111V-746H36V-620H111V-267H25V-141H141C113 -84 64 -25 12 13C45 32 101 73 128 98C181 50 241 -29 278 -102L144 -141H386L292 -89C332 -42 382 23 403 63L485 15C517 31 574 72 597 96C647 9 672 -115 684 -234H803V-60C803 -45 798 -40 783 -40C769 -40 721 -39 684 -42C702 -6 720 57 724 95C800 96 853 92 892 69C931 47 943 9 943 -58Z"],"新":[1000,[15,-867,973,93],"M100 -219C80 -159 47 -89 15 -43C42 -28 88 4 109 22C142 -31 184 -116 210 -186ZM334 -642C326 -610 311 -570 299 -539H167L239 -559C235 -581 224 -614 214 -642ZM500 -239V-360H360V-421H520V-539H428C440 -565 453 -595 468 -628L392 -642H504V-759H370C359 -793 343 -834 330 -867L184 -832C192 -810 200 -784 207 -759H49V-642H173L95 -623C103 -598 113 -564 118 -539H33V-421H219V-360H40V-239H219V86H360V-239ZM973 -528H680V-667C774 -685 873 -711 955 -744L845 -851C771 -815 654 -781 545 -760V-395C545 -314 543 -218 524 -130C506 -163 482 -202 460 -234L367 -181C394 -137 427 -76 443 -38L511 -81C501 -49 489 -19 472 8C502 23 561 68 584 93C667 -33 680 -245 680 -394H748V90H889V-394H973Z"],"紀":[1000,[24,-865,974,83],"M246 -371C261 -388 276 -405 290 -423C296 -409 302 -394 308 -379ZM467 -273C454 -327 420 -414 389 -479L311 -449C363 -514 411 -584 449 -654L328 -732C307 -685 280 -637 253 -592L205 -589C253 -657 299 -736 333 -811L203 -865C169 -759 106 -650 85 -622C65 -592 47 -574 26 -568C41 -534 62 -471 69 -445C84 -453 106 -459 167 -466C146 -438 129 -417 118 -406C83 -368 61 -346 31 -339C47 -303 70 -235 77 -209C103 -223 144 -234 345 -266C349 -251 353 -237 355 -224ZM60 -185C56 -104 46 -15 24 42C54 50 112 68 139 83C160 22 176 -74 180 -166ZM185 -169C196 -96 207 0 208 63L329 32C325 -32 313 -125 299 -198ZM306 -194C326 -133 350 -52 359 0L472 -42C460 -93 436 -170 413 -230ZM681 -59C641 -59 635 -65 635 -111V-357H772V-299H922V-805H465V-655H772V-500H482V-110C482 33 525 75 658 75H796C921 75 959 17 974 -169C934 -179 870 -205 837 -230C831 -87 824 -59 783 -59Z"],"錄":[1000,[15,-862,986,96],"M169 -604C192 -632 213 -662 233 -692C262 -663 292 -632 318 -604ZM559 -195C495 -156 431 -117 385 -93L384 -106L280 -91V-309H391V-431H280V-484H340V-580C352 -567 362 -555 370 -544L451 -638C416 -678 348 -741 292 -793C297 -802 302 -812 306 -821L199 -862C157 -773 84 -688 15 -632C30 -597 53 -517 56 -487C71 -500 86 -513 101 -528V-484H164V-431H39V-309H164V-76C111 -68 62 -62 22 -58L50 72C148 54 273 31 391 7L386 -68L445 22C494 -12 551 -52 600 -90ZM31 -271C44 -218 58 -149 62 -103L159 -131C153 -175 138 -243 123 -295ZM365 -118C379 -158 395 -221 412 -277L322 -298C317 -251 304 -182 293 -137ZM600 -630 609 -666H744L737 -630ZM869 -369C842 -329 797 -277 766 -247L844 -176C879 -205 926 -251 968 -294L878 -369H969V-495H845C864 -580 883 -677 896 -766L797 -779L775 -774H636L651 -842L517 -856C496 -747 461 -609 433 -522H715L709 -495H406V-369H488L400 -306C431 -267 473 -213 490 -180L591 -256C572 -287 531 -334 500 -369H608V-39C608 -29 605 -26 593 -26C583 -26 548 -26 520 -27C537 7 554 60 558 96C616 96 661 93 696 74C733 54 741 21 741 -37V-369ZM741 -103C794 -65 871 -9 906 25L986 -72C947 -104 868 -155 817 -189Z"]},"M":{"最":[1000,[47,-805,957,78],"M253 -737H745V-494H839V-805H164V-494H253ZM707 -687H292V-628H707ZM292 -517H704V-576H292ZM796 -262C773 -214 741 -171 704 -134C667 -171 638 -215 617 -262ZM226 -143H383V-89C329 -84 276 -79 226 -74ZM383 -386V-332H226V-386ZM226 -266H383V-210H226ZM852 -337 836 -334H497V-262H593L539 -247C565 -184 600 -129 643 -81C591 -44 533 -15 473 3V-386H938V-462H59V-386H140V-66C106 -63 75 -61 47 -59L57 20C146 11 265 -1 383 -16V78H473V6C489 23 510 56 521 76C587 53 650 20 706 -22C761 22 827 56 902 78C914 56 938 22 957 6C886 -11 823 -40 769 -78C831 -141 880 -219 909 -315Z"],"佳":[1000,[37,-839,958,78],"M586 -504H330V-416H940V-504H680V-630H895V-717H680V-839H586V-717H377V-630H586ZM260 -835C210 -689 127 -543 37 -449C53 -428 79 -378 87 -356C113 -384 137 -414 161 -447V78H253V-598C289 -665 322 -738 347 -808ZM680 -46V-192H913V-280H680V-382H586V-280H358V-192H586V-46H299V44H958V-46Z"],"新":[1000,[41,-846,958,74],"M503 -737H352C339 -770 319 -812 302 -846L210 -822C222 -797 235 -765 246 -737H63V-660H503ZM133 -223C112 -159 78 -91 41 -44C60 -34 90 -12 105 0C141 -51 181 -131 206 -201ZM505 -266V-345H335V-436H519V-514H402C419 -551 436 -597 453 -641L367 -659C357 -617 336 -556 318 -514H160L234 -535C229 -568 213 -619 197 -658L121 -639C138 -600 152 -548 156 -514H47V-436H245V-345H53V-266H245V73H335V-266ZM370 -197C400 -149 434 -84 450 -42L515 -81C499 -121 465 -184 432 -231ZM958 -507H648V-682C750 -700 858 -724 940 -756L867 -824C795 -793 672 -762 561 -743V-397C561 -266 554 -97 475 19C494 29 532 57 546 74C635 -53 648 -253 648 -397V-421H765V74H856V-421H958Z"],"紀":[1000,[43,-845,960,63],"M449 -269C437 -321 405 -405 374 -469L304 -444C316 -418 326 -390 337 -361L196 -343C276 -431 356 -538 418 -647L339 -696C318 -652 291 -607 265 -566L169 -558C224 -631 278 -721 320 -809L236 -845C195 -737 124 -624 102 -595C81 -566 62 -545 45 -542C55 -519 68 -477 73 -459C88 -466 110 -472 208 -483C174 -436 145 -400 130 -384C97 -348 74 -324 50 -319C60 -296 75 -251 80 -233C101 -245 136 -252 361 -289C367 -270 372 -252 375 -238ZM93 -196C83 -115 67 -27 43 33C63 39 101 51 118 60C141 -1 161 -95 172 -182ZM207 -186C219 -115 230 -23 232 38L311 18C307 -43 295 -133 282 -203ZM323 -207C344 -146 369 -65 378 -13L453 -40C441 -91 416 -169 393 -230ZM644 -23C594 -23 585 -30 585 -70V-379H806V-328H901V-789H466V-693H806V-470H488V-70C488 36 522 63 633 63H819C923 63 948 18 960 -138C934 -145 894 -161 872 -177C866 -48 858 -23 812 -23Z"],"錄":[1000,[24,-841,961,79],"M577 -182C512 -137 446 -92 399 -63L397 -94L271 -73V-336H391V-415H271V-510H350V-588H139C174 -628 209 -673 238 -720C293 -665 353 -603 387 -563L440 -623C404 -665 333 -731 275 -786C280 -795 284 -805 289 -814L218 -841C174 -747 99 -658 24 -599C36 -577 54 -529 58 -510C74 -524 92 -539 109 -557V-510H195V-415H54V-336H195V-61C135 -51 80 -42 37 -36L58 48C153 30 280 5 401 -20L400 -37L435 14C487 -23 549 -69 605 -115ZM60 -282C74 -225 89 -151 94 -102L161 -120C154 -168 138 -241 123 -297ZM355 -115C370 -160 386 -230 403 -289L340 -306C333 -254 317 -177 305 -130ZM426 -318C464 -279 510 -223 531 -189L596 -239C573 -272 526 -325 488 -362ZM567 -605C574 -629 581 -656 588 -682H775C771 -659 766 -632 760 -605ZM955 -390V-471H819C840 -560 861 -665 874 -749L810 -758L795 -754H606C612 -780 618 -806 623 -830L537 -840C516 -742 483 -613 458 -533H745C741 -511 737 -491 732 -471H406V-390H634V-14C634 -4 631 -1 619 0C609 0 572 0 536 -1C547 21 559 56 561 79C618 79 657 77 685 64C713 52 720 29 720 -13V-390ZM808 -186C847 -218 898 -267 940 -312L877 -365C847 -323 794 -267 757 -233ZM736 -130C794 -88 873 -25 909 14L961 -50C923 -87 844 -146 786 -186Z"],"張":[1000,[65,-794,967,82],"M160 -352C162 -396 163 -445 164 -493H351V-793H65V-710H266V-577H84C84 -478 79 -351 72 -271H265C255 -106 245 -40 229 -22C219 -12 210 -11 193 -11C175 -11 130 -11 84 -16C101 10 110 47 112 75C160 77 207 77 233 74C264 71 283 63 301 40C330 8 341 -84 353 -315C354 -327 354 -352 354 -352ZM859 -287C831 -255 784 -214 744 -184C713 -222 687 -264 665 -307H946V-386H537V-454H890V-523H537V-589H889V-656H537V-720H927V-794H446V-386H374V-307H427V-64C427 -23 408 -4 391 6C405 23 425 61 431 82C449 67 481 54 667 -10C664 -29 661 -64 661 -87L515 -41V-307H582C649 -148 765 -5 904 66C918 43 946 10 967 -8C903 -36 843 -79 791 -131C834 -159 884 -194 929 -228Z"],"差":[1000,[37,-841,940,79],"M628 -179H855V-260H344V-179H534V-26H250V56H922V-26H628ZM546 -408V-482H852V-560H546V-632H903V-713H707C729 -742 753 -778 775 -815L675 -841C662 -803 632 -750 610 -714L613 -713H379L390 -718C377 -752 346 -801 315 -837L235 -805C256 -777 278 -743 292 -713H103V-632H451V-560H153V-482H451V-408H60V-326H252C215 -178 144 -60 37 14C60 28 99 62 116 79C229 -10 309 -149 352 -326H940V-408Z"],"一":[1000,[47,-441,957,-339],"M47 -441V-339H957V-441Z"],"號":[1000,[41,-839,968,80],"M310 -595H156V-731H310ZM382 -799H88V-528H382ZM183 -292C189 -319 195 -349 201 -378H404V-459H41V-378H122C112 -322 97 -263 85 -219H283C274 -86 262 -33 247 -17C239 -9 230 -7 216 -7C201 -7 165 -8 128 -11C141 10 149 43 151 66C191 69 230 69 252 66C279 63 297 56 313 37C340 9 352 -69 365 -258C366 -270 367 -292 367 -292ZM590 -268C584 -134 568 -37 478 19C496 31 519 61 528 80C638 10 660 -106 667 -268ZM738 -379C717 -379 714 -389 714 -413V-438L835 -450L827 -514L714 -503V-570H874C868 -534 862 -498 856 -472L925 -455C938 -501 954 -573 965 -634L908 -648L895 -644H724V-702H920V-777H724V-839H636V-644H442V-392C442 -264 434 -92 356 31C374 40 411 65 424 80C509 -52 523 -252 523 -391V-570H635V-495L541 -486L550 -421L635 -430V-415C635 -344 651 -310 723 -310H836C860 -310 888 -311 903 -317C900 -338 898 -361 896 -385C883 -380 850 -379 833 -379ZM839 -22C831 -22 824 -24 821 -27C816 -30 815 -36 815 -42V-267H738V-39C738 11 741 26 757 41C772 55 796 60 818 60H872C891 60 913 55 926 48C940 40 950 27 957 7C963 -10 967 -59 968 -106C946 -113 917 -129 902 -143C903 -99 901 -62 899 -46C897 -37 892 -30 888 -27C884 -23 874 -22 865 -22Z"],"中":[1000,[97,-838,903,78],"M546 -331V-573H806V-331ZM190 -331V-573H449V-331ZM546 -664V-838H449V-664H97V-181H190V-240H449V78H546V-240H806V-186H903V-664Z"],"獎":[1000,[38,-843,961,83],"M198 -466H267V-273H351V-836H267V-679H172V-814H94V-606H267V-539H50V-466H115V-463C115 -424 105 -350 44 -303C65 -293 99 -274 116 -261C183 -318 198 -411 198 -460ZM801 -734C776 -707 744 -683 707 -662C685 -687 658 -712 630 -734ZM957 -130V-207H779L801 -230C783 -249 749 -275 718 -297C746 -298 768 -300 786 -307C814 -318 822 -336 822 -376V-459H942V-522H822V-592H734V-522H447C646 -553 829 -618 913 -766L864 -792L849 -789H686C703 -801 717 -813 732 -825L654 -843C601 -800 509 -760 389 -732C405 -720 427 -696 437 -679C481 -692 522 -706 560 -721C592 -696 625 -663 649 -636C570 -604 477 -584 383 -574C395 -561 410 -539 417 -522H386V-459H495L455 -428C493 -403 538 -364 559 -335L619 -384C601 -407 566 -437 531 -459H734V-379C734 -368 730 -366 719 -365C708 -364 669 -364 629 -366C640 -345 651 -318 654 -296H690L658 -265C681 -249 710 -227 731 -207H540C542 -218 542 -228 542 -238V-303H450V-240C450 -230 449 -219 447 -207H46V-130H404C352 -77 247 -25 38 7C57 28 80 62 91 83C366 38 476 -47 519 -130H558L527 -83C654 -36 830 36 917 79L961 5C879 -32 731 -88 613 -130ZM576 -674C513 -670 460 -666 414 -664L422 -612C471 -617 522 -621 577 -627Z"],"媽":[1000,[32,-834,940,80],"M272 -555C271 -463 263 -353 222 -244C196 -270 168 -294 143 -318C158 -385 174 -465 188 -547ZM362 -97C342 -122 315 -152 284 -184C339 -316 349 -450 350 -562L386 -566V-638L350 -636V-699H272V-632L201 -628C211 -699 220 -768 226 -831L147 -834C142 -769 133 -698 122 -624C91 -623 63 -622 37 -621L46 -535L109 -540C92 -447 73 -358 55 -292C96 -255 142 -210 185 -166C150 -102 101 -40 32 16C51 27 79 55 92 73C158 18 206 -42 243 -104C269 -75 291 -49 307 -26ZM421 29C450 -28 470 -122 483 -194L412 -218C401 -147 378 -58 349 -2ZM512 -183C522 -124 528 -49 526 0L594 -11C595 -60 588 -134 576 -192ZM616 -190C634 -141 651 -78 657 -37L721 -56C714 -96 696 -159 676 -206ZM828 -117C817 -147 791 -196 764 -231L714 -210C739 -173 764 -124 775 -92ZM499 -418H645V-339H499ZM645 -718V-643H499V-718ZM645 -492H499V-570H645ZM733 -339V-418H901V-492H733V-570H900V-643H733V-718H928V-799H414V-258H851C843 -91 833 -26 818 -8C810 1 802 3 787 3C771 3 735 2 695 -1C709 21 717 55 719 79C763 81 805 80 827 78C855 75 873 67 891 46C917 16 927 -73 938 -303C939 -314 940 -339 940 -339Z"],"幫":[1000,[60,-839,946,78],"M259 -279H750V-240H259ZM259 -368H750V-329H259ZM892 -146H545V-187H836V-421H538C547 -436 557 -453 567 -471L507 -483L508 -530C447 -526 386 -521 328 -517V-558H483V-609H328V-648H501V-698H328V-737H472V-786H328V-839H240V-786H102V-737H240V-698H66V-648H240V-609H87V-558H240V-512L60 -500L66 -441C174 -449 325 -462 475 -474C470 -458 462 -438 454 -421H176V-187H453V-146H126V63H216V-81H453V78H545V-81H800V-21C800 -9 796 -6 782 -5C769 -4 720 -4 670 -6C680 14 694 40 699 62C769 62 818 63 851 52C882 40 892 21 892 -20ZM699 -563C682 -595 643 -643 609 -676L548 -644C581 -609 619 -559 634 -525ZM845 -755V-838H759V-755H508V-685H759V-527C759 -516 755 -513 742 -512C730 -512 690 -512 648 -513C660 -494 673 -467 679 -445C739 -445 779 -446 809 -458C837 -469 845 -485 845 -524V-685H946V-755Z"],"你":[1000,[19,-834,959,80],"M256 -834C202 -688 113 -542 19 -449C34 -428 61 -378 70 -355C99 -386 128 -421 156 -460V78H244V-598C282 -666 316 -737 343 -808ZM438 -406C413 -291 368 -176 309 -102C330 -91 371 -67 388 -52C447 -134 499 -260 529 -389ZM856 -567C850 -519 843 -472 836 -438L915 -423C928 -479 946 -567 959 -643L894 -656L879 -653H501C521 -705 538 -759 552 -814L460 -834C426 -693 369 -552 294 -464C316 -450 353 -420 370 -403C404 -448 436 -504 466 -567H601V-29C601 -16 596 -13 583 -13C570 -12 527 -12 482 -13C496 12 511 54 515 80C578 80 623 77 653 62C683 46 693 19 693 -29V-567ZM749 -388C801 -284 847 -145 861 -55L950 -87C934 -177 887 -311 832 -415Z"],"對":[1000,[47,-838,950,79],"M212 -410 271 -444C259 -474 228 -516 200 -549H396C382 -508 355 -450 333 -410ZM950 -579H863V-837H773V-579H547V-626H406V-662L443 -640C476 -671 517 -719 555 -763L481 -804C463 -773 433 -731 406 -698V-838H331V-626H268V-838H194V-705C175 -738 145 -777 116 -806L59 -768C93 -731 130 -677 145 -642L194 -675V-626H50V-549H186L130 -519C158 -487 188 -442 201 -410H81V-333H257V-247H103V-171H257V-72C178 -62 105 -54 47 -48L60 39C188 22 373 0 547 -24L545 -106C478 -97 410 -89 343 -82V-171H500V-247H343V-333H518V-410H417C436 -444 457 -483 477 -521L399 -549H546V-492H773V-31C773 -14 767 -9 750 -8C734 -8 682 -7 626 -9C639 14 653 55 658 79C738 79 787 76 819 61C851 46 863 21 863 -31V-492H950ZM730 -200C721 -260 684 -352 643 -423L566 -396C604 -324 639 -229 646 -171Z"],"到":[1000,[62,-825,915,60],"M373 -243H562V-324H373V-423H285V-324H96V-243H285V-89C201 -74 122 -61 62 -53L82 35C214 10 402 -25 578 -59L573 -140C506 -128 439 -116 373 -105ZM71 -696H214C186 -633 152 -579 140 -562C123 -538 108 -521 92 -517C103 -494 116 -451 122 -432C149 -443 187 -448 482 -473C494 -454 503 -434 511 -418L583 -464C554 -522 491 -612 437 -677L370 -638C392 -611 414 -579 436 -547L215 -530C252 -579 288 -638 317 -696H584V-777H71ZM718 -751H631V-151H718ZM824 -825V-51C824 -34 819 -29 802 -29C786 -28 731 -28 675 -30C689 -6 704 36 708 60C783 60 837 58 871 43C903 29 915 2 915 -51V-825Z"],"想":[1000,[34,-836,957,58],"M816 -636H595V-712H816ZM816 -487H595V-565H816ZM816 -338H595V-417H816ZM905 -787H510V-264H905ZM412 -230C457 -185 517 -123 545 -86L613 -143C582 -179 521 -238 476 -280ZM129 26C166 -30 198 -119 218 -188L136 -221C117 -152 84 -69 45 -16ZM319 -253V-480C360 -445 408 -401 432 -376L482 -452C456 -471 357 -543 319 -566V-614H469V-693H319V-836H231V-693H58V-614H216C174 -519 104 -423 34 -373C53 -357 81 -328 95 -307C144 -349 192 -414 231 -486V-252ZM435 -25C378 -25 368 -29 368 -56V-204H276V-55C276 33 307 58 427 58H622C720 58 746 27 759 -105C733 -111 695 -124 675 -139C669 -39 662 -25 615 -25ZM754 -198C794 -134 847 -46 871 6L957 -38C931 -89 876 -174 835 -236Z"],"太":[1000,[38,-839,968,80],"M943 -487V-582H538C547 -673 548 -761 549 -839H448C447 -762 448 -674 439 -582H64V-487H425C388 -297 293 -107 38 1C64 21 93 54 107 79C217 29 299 -35 361 -110C423 -53 495 23 528 72L611 11C571 -42 489 -120 424 -175L396 -156C452 -236 487 -324 510 -414C585 -188 708 -14 899 80C914 53 946 14 968 -6C775 -89 650 -269 582 -487Z"],"多":[1000,[65,-842,935,80],"M659 -682C618 -631 564 -585 503 -546C466 -577 402 -617 343 -647C361 -658 379 -670 395 -682ZM735 -764 720 -760H490C510 -779 529 -799 547 -819L444 -842C377 -759 249 -669 73 -610C93 -595 122 -563 135 -541C182 -560 225 -580 265 -601C320 -572 382 -533 422 -499C312 -443 187 -403 65 -382C81 -363 100 -326 108 -302C380 -360 668 -494 795 -728ZM804 -328C764 -262 708 -208 642 -164C601 -202 531 -248 470 -282C495 -297 518 -312 541 -328ZM873 -412 857 -408H640C665 -431 687 -454 708 -478L605 -502C528 -407 381 -308 174 -244C193 -228 220 -193 230 -172C286 -192 338 -214 386 -237C446 -204 515 -155 558 -116C437 -56 293 -22 142 -5C158 16 176 55 182 80C513 33 812 -88 935 -379Z"],"手":[1000,[51,-838,951,76],"M951 -328H550V-470H894V-559H550V-706C664 -720 770 -737 857 -762L788 -838C632 -793 350 -767 114 -756C123 -736 135 -698 136 -675C237 -679 346 -686 453 -695V-559H119V-470H453V-328H51V-237H453V-42C453 -21 445 -14 423 -14C400 -13 320 -13 240 -16C255 9 273 51 279 76C382 77 450 75 491 60C533 46 550 20 550 -41V-237H951Z"],"滑":[1000,[44,-826,949,86],"M330 -706C290 -740 210 -792 154 -826L96 -764C154 -726 233 -671 270 -636ZM268 -448C229 -478 152 -523 98 -552L44 -487C99 -454 175 -406 212 -376ZM162 59C209 -32 261 -148 301 -247L226 -303C181 -194 121 -70 77 4ZM493 -235C567 -225 660 -200 710 -178L739 -242C688 -263 594 -285 522 -292ZM472 -330H763V-183C651 -159 540 -137 462 -122C470 -171 472 -219 472 -260ZM851 -403H385V-262C385 -174 377 -53 309 36C329 46 367 71 383 86C428 27 450 -49 462 -123L490 -52C567 -68 666 -92 763 -114V-9C763 3 759 7 746 7C733 8 686 8 641 6C652 26 663 58 667 80C735 80 782 79 812 67C842 55 851 33 851 -9ZM475 -731H759V-673H575V-537H475ZM759 -537H651V-613H759ZM846 -537V-804H391V-537H292V-361H377V-464H860V-361H949V-537Z"],"掉":[1000,[38,-838,957,80],"M351 -415C318 -405 285 -394 253 -385V-560H355V-646H253V-838H161V-646H46V-560H161V-358C115 -345 73 -333 38 -325L61 -235C91 -244 126 -255 161 -266V-30C161 -15 155 -11 141 -10C129 -10 87 -10 43 -11C55 12 67 51 71 74C139 75 184 72 214 58C242 44 253 19 253 -30V-294C289 -306 325 -317 361 -328ZM471 -387H806V-309H471ZM471 -532H806V-456H471ZM957 -161H686V-236H898V-605H685V-681H944V-760H685V-838H594V-605H383V-236H594V-161H328V-79H594V80H686V-79H957Z"],"了":[1000,[100,-770,897,80],"M823 -770 802 -765H100V-673H711C641 -607 543 -537 456 -492V-36C456 -18 448 -13 427 -12C404 -11 326 -11 248 -14C263 11 281 53 285 80C384 81 452 79 495 64C538 51 553 23 553 -34V-445C676 -515 809 -619 897 -716Z"],"本":[1000,[36,-839,963,78],"M548 -193V-543H559C608 -413 678 -289 762 -193ZM232 -193C317 -289 388 -412 437 -543H450V-193ZM936 -543V-637H548V-839H450V-637H67V-543H343C275 -382 162 -230 36 -150C59 -131 89 -98 105 -74C148 -106 189 -144 229 -188V-99H450V78H548V-99H769V-186C806 -144 847 -107 890 -77C906 -104 940 -140 963 -159C835 -237 721 -385 652 -543Z"],"期":[1000,[38,-828,927,83],"M218 -328H374V-242H218ZM374 -632V-557H218V-632ZM218 -484H374V-401H218ZM528 -242H460V-632H532V-713H460V-828H374V-713H218V-828H134V-713H53V-632H134V-242H41V-161H528ZM172 -145C143 -82 92 -18 38 25C60 38 96 64 112 80C166 31 224 -46 260 -121ZM316 -109C354 -62 400 3 420 43L495 -2C474 -42 426 -103 387 -148ZM659 -338C661 -370 661 -402 661 -431V-484H837V-338ZM837 -707V-566H661V-707ZM927 -791H573V-431C573 -288 566 -101 487 29C507 39 546 66 561 83C618 -8 642 -135 653 -254H837V-32C837 -16 831 -12 816 -11C803 -11 753 -10 706 -12C718 11 730 52 733 76C807 77 855 75 885 59C916 45 927 18 927 -31Z"],"茶":[1000,[42,-838,964,80],"M659 -564H753V-659H940V-743H753V-838H659V-743H522V-659H659ZM255 -564H349V-659H471V-742H349V-838H255V-742H56V-659H255ZM269 -183C224 -117 140 -55 59 -17C82 -3 120 26 137 44C217 -2 308 -77 362 -155ZM829 -216V-302H548V-418H451V-302H161V-216H451V80H548V-216ZM623 -141C703 -87 801 -7 847 46L922 -9C873 -62 773 -139 694 -190ZM489 -632C407 -519 234 -430 42 -379C60 -362 86 -326 98 -303C258 -351 400 -422 502 -518C610 -427 768 -348 904 -308C916 -330 944 -367 964 -385C818 -420 651 -493 554 -572C561 -581 568 -590 574 -599Z"],"葉":[1000,[55,-840,948,79],"M660 -654H752V-708H941V-780H752V-840H660V-780H519V-708H660ZM253 -654H344V-708H480V-780H344V-840H253V-780H62V-708H253ZM259 -131C219 -75 147 -23 77 11C98 26 134 55 152 72C222 32 301 -34 349 -102ZM700 -509V-449H516V-509ZM948 -207H545V-269H913V-342H277V-509H428V-391H791V-509H942V-582H791V-649H700V-582H516V-656H428V-582H277V-649H185V-582H59V-509H185V-269H454V-207H55V-134H454V79H545V-134H717L649 -89C720 -43 808 26 849 71L925 18C881 -27 794 -90 725 -134H948Z"],"蛋":[1000,[35,-799,960,92],"M807 -719C797 -694 785 -669 775 -648V-653H545V-719ZM244 -698C208 -585 130 -494 35 -442C50 -420 72 -374 78 -353C155 -399 220 -465 269 -546C345 -451 459 -433 635 -433H928C933 -458 947 -496 960 -516C898 -514 683 -514 636 -514C604 -514 573 -514 545 -516V-587H775V-629L846 -609C874 -653 904 -721 927 -781L860 -799L844 -795H106V-719H453V-526C387 -539 338 -563 304 -611C314 -632 323 -655 331 -677ZM547 -43V-131H702L660 -95C680 -80 703 -64 726 -47ZM239 -201V-284H455V-201ZM757 -284V-201H547V-284ZM850 -131V-355H547V-414H455V-355H151V-131H455V-42C304 -39 167 -37 68 -36L75 52C263 47 547 34 814 22C846 47 875 72 896 92L957 32C907 -10 817 -78 741 -131Z"],"停":[1000,[32,-845,952,79],"M329 -755V-678H949V-755H692C681 -783 662 -819 645 -845L560 -821C571 -801 583 -778 593 -755ZM480 -567H782V-497H480ZM872 -432V-631H395V-432ZM254 -837C204 -690 121 -546 32 -452C48 -429 74 -379 82 -358C106 -384 130 -414 153 -447V79H238V-585C277 -656 311 -734 338 -809ZM403 -166H587V-20C587 -8 583 -4 567 -4C552 -3 496 -3 442 -5C454 18 465 51 470 76C547 76 599 76 635 64C671 52 681 28 681 -17V-166H855V-240H403ZM310 -380V-211H390V-305H869V-211H952V-380Z"],"車":[1000,[54,-839,950,81],"M246 -290V-375H449V-290ZM246 -529H449V-446H246ZM752 -529V-446H545V-529ZM752 -290H545V-375H752ZM950 -145H545V-214H845V-606H545V-668H917V-753H545V-839H449V-753H83V-668H449V-606H156V-214H449V-145H54V-61H449V81H545V-61H950Z"],"大":[1000,[45,-838,957,77],"M939 -466V-562H536C548 -661 549 -757 550 -838H449C448 -758 449 -662 437 -562H65V-466H420C380 -285 283 -105 45 -1C71 19 101 52 116 77C343 -30 451 -203 502 -384C580 -172 701 -10 888 77C903 49 934 10 957 -10C768 -89 642 -258 574 -466Z"],"杯":[1000,[30,-839,974,79],"M412 -391C394 -412 321 -488 289 -515V-542H415V-630H289V-839H200V-630H54V-542H188C157 -414 94 -267 30 -185C44 -164 66 -127 76 -100C122 -162 166 -257 200 -359V78H289V-419C317 -383 345 -343 360 -319ZM718 -494V-559C738 -594 756 -632 772 -670H955V-759H399V-670H669C602 -516 488 -386 351 -308C370 -289 403 -249 415 -229C492 -279 564 -344 625 -420V79H718V-464C790 -398 870 -311 907 -253L974 -317C932 -379 839 -471 763 -535Z"],"微":[1000,[29,-839,970,83],"M607 -746H538V-563H481V-838H409V-563H349V-747H282V-493H607ZM184 -839C154 -776 93 -695 39 -645C52 -628 73 -592 82 -574C147 -634 215 -726 260 -807ZM201 -637C160 -535 94 -431 29 -363C44 -343 67 -299 76 -280C96 -302 115 -328 135 -356V78H217V-488C238 -528 257 -569 273 -608ZM269 -362H604V-435H270ZM315 -325C313 -168 304 -63 234 0C253 15 278 48 288 68C377 -10 392 -141 395 -325ZM562 -153V-325H485V-153C485 -113 469 -94 455 -85C468 -66 484 -27 489 -6C502 -22 524 -43 654 -125C647 -142 639 -171 634 -193ZM838 -574C828 -465 812 -367 787 -282C762 -363 746 -454 734 -551C737 -558 740 -566 742 -574ZM959 -574V-653H765C779 -708 791 -766 800 -825L720 -838C700 -688 662 -547 597 -455C614 -437 642 -400 650 -382C662 -399 674 -416 684 -436C699 -341 718 -254 747 -177C707 -96 655 -30 585 20C602 34 633 66 644 83C702 36 749 -19 786 -85C820 -20 862 33 915 73C927 51 952 19 970 3C910 -37 864 -97 828 -171C874 -283 901 -416 917 -574Z"],"糖":[1000,[31,-841,958,79],"M311 -776C300 -713 275 -620 257 -564L310 -548C332 -601 358 -686 379 -758ZM154 -564C146 -622 127 -709 106 -777L48 -764C67 -696 86 -608 92 -550ZM115 -367C100 -285 65 -176 31 -118C44 -96 61 -60 69 -35C114 -107 151 -245 169 -349ZM377 -208C365 -235 307 -345 291 -368L246 -338V-420H358V-507H246V-838H172V-507H46V-420H172V79H246V-333C267 -292 305 -194 320 -149ZM957 -661V-741H742C733 -772 720 -811 707 -841L614 -824C623 -800 633 -768 640 -741H404V-442C404 -298 395 -106 300 29C321 38 356 61 371 76C470 -69 485 -287 485 -442V-661ZM744 -401H833V-343H744ZM744 -526H833V-467H744ZM838 -30H596V-141H838ZM910 -276V-396H958V-473H910V-593H744V-650H663V-593H517V-526H663V-467H487V-401H663V-343H514V-276H663V-216H518V78H596V40H838V76H919V-216H744V-276Z"],"加":[1000,[31,-825,913,79],"M278 -656C279 -711 279 -768 279 -825H187C187 -767 187 -711 186 -656H57V-565H184C177 -323 149 -117 31 13C53 27 85 58 100 79C232 -67 266 -298 275 -565H405C397 -205 389 -74 368 -47C359 -32 350 -30 334 -30C317 -30 277 -31 233 -33C249 -8 259 32 260 60C306 62 350 62 378 58C410 53 429 43 449 14C480 -31 487 -179 495 -611C496 -623 496 -656 496 -656ZM655 -99V-630H819V-99ZM566 -720V62H655V-10H819V54H913V-720Z"],"購":[1000,[32,-839,958,80],"M291 -615H165V-726H291ZM291 -431H165V-544H291ZM291 -247H165V-361H291ZM375 -802H84V-172H375ZM133 -157C114 -85 77 -15 32 32C51 43 86 66 102 80C147 27 190 -55 215 -137ZM254 -128C285 -78 321 -9 334 34L407 -1C391 -44 356 -109 324 -158ZM713 -151V-215H819V-151ZM530 -215H631V-151H530ZM631 -335V-276H530V-335ZM819 -335V-276H713V-335ZM609 -574H737V-521H609ZM609 -689H737V-640H609ZM958 -151H905V-404H713V-452H956V-521H820V-574H919V-640H820V-689H935V-758H820V-839H737V-758H609V-839H527V-758H412V-689H527V-640H437V-574H527V-521H392V-452H631V-404H447V-151H388V-83H447V80H530V-83H819V-12C819 0 816 4 802 4C789 5 743 5 697 3C708 24 719 57 722 78C791 78 837 78 867 65C896 52 905 30 905 -11V-83H958Z"],"襪":[1000,[37,-842,960,81],"M784 -693H953V-766H784V-839H703V-637H784ZM542 -637H622V-839H542V-767H372V-694H542ZM283 -717C266 -750 231 -802 202 -842L135 -800C164 -759 198 -704 215 -668ZM772 -554H855V-468H772ZM706 -468H623V-554H706ZM557 -468H479V-554H557ZM830 -233C810 -197 786 -163 755 -131C741 -166 730 -207 720 -251H949V-323H879L913 -351C891 -366 855 -387 823 -404H933V-618H404V-432L355 -476C338 -446 310 -406 286 -375C276 -385 267 -395 259 -403C306 -475 347 -554 376 -634L328 -671L313 -666H57V-582H269C214 -466 123 -348 37 -282C49 -264 71 -216 78 -190C108 -217 140 -248 170 -284V79H255V-306C289 -261 326 -210 344 -179L394 -254C383 -267 356 -298 327 -331C350 -355 377 -387 404 -416V-404H791L755 -376C782 -360 816 -340 841 -323H708C705 -348 703 -375 702 -402H623C624 -375 627 -348 630 -323H399V-215C399 -141 389 -42 317 32C336 41 374 66 388 81C446 20 469 -61 478 -136C517 -107 560 -73 585 -51L637 -104C606 -132 546 -174 502 -202L481 -184C482 -193 482 -203 482 -213V-251H640C653 -186 671 -126 694 -77C648 -41 596 -11 541 13C557 26 583 58 595 72C642 49 688 20 730 -13C769 44 816 77 866 77C923 78 948 51 960 -51C942 -58 916 -71 899 -87C897 -23 890 1 870 1C844 2 815 -21 789 -63C835 -107 874 -157 903 -213Z"],"子":[1000,[53,-781,950,79],"M950 -403H553V-495C667 -555 790 -645 875 -727L805 -781L784 -776H152V-685H682C617 -633 530 -579 456 -544V-403H53V-310H456V-39C456 -21 450 -16 429 -15C407 -14 332 -14 256 -17C272 9 290 52 296 79C389 79 455 77 497 62C539 48 553 20 553 -37V-310H950Z"],"上":[1000,[53,-825,948,31],"M518 -63V-435H879V-528H518V-825H418V-63H53V31H948V-63Z"]},"m":{"0":[602,[65,-742,537,14],"M236 -366Q236 -393 255 -413Q273 -432 300 -432Q327 -432 347 -413Q366 -393 366 -366Q366 -339 347 -320Q328 -301 300 -301Q272 -301 254 -319Q236 -338 236 -366ZM301 -664Q232 -664 198 -590Q164 -516 164 -364Q164 -212 198 -138Q232 -64 301 -64Q370 -64 404 -138Q438 -212 438 -364Q438 -516 404 -590Q370 -664 301 -664ZM301 -742Q417 -742 477 -646Q537 -551 537 -364Q537 -177 477 -82Q417 14 301 14Q184 14 125 -82Q65 -177 65 -364Q65 -551 125 -646Q184 -742 301 -742Z"],"1":[602,[120,-729,534,0],"M132 -83H285V-640L120 -603V-693L284 -729H383V-83H534V0H132Z"],"2":[602,[74,-742,517,0],"M182 -83H517V0H74V-83Q166 -179 234 -253Q302 -327 328 -357Q377 -417 394 -453Q411 -490 411 -529Q411 -590 375 -625Q339 -659 277 -659Q232 -659 184 -643Q135 -627 80 -594V-694Q130 -718 179 -730Q228 -742 275 -742Q382 -742 447 -685Q512 -628 512 -536Q512 -489 490 -442Q469 -396 420 -339Q393 -307 341 -251Q289 -195 182 -83Z"],"3":[602,[67,-742,527,14],"M379 -390Q451 -371 489 -323Q527 -274 527 -201Q527 -101 459 -43Q392 14 272 14Q222 14 169 5Q117 -4 67 -22V-120Q117 -94 165 -82Q213 -69 261 -69Q342 -69 386 -105Q429 -142 429 -211Q429 -274 386 -312Q342 -349 268 -349H193V-430H268Q336 -430 374 -460Q412 -490 412 -543Q412 -599 377 -629Q341 -659 276 -659Q232 -659 186 -649Q140 -640 89 -620V-711Q148 -727 194 -734Q240 -742 276 -742Q382 -742 446 -689Q510 -635 510 -547Q510 -487 476 -447Q443 -407 379 -390Z"],"4":[602,[50,-729,554,0],"M359 -639 129 -254H359ZM343 -729H457V-254H554V-174H457V0H359V-174H50V-267Z"],"5":[602,[70,-729,522,14],"M101 -729H470V-646H191V-467Q212 -475 233 -478Q254 -482 276 -482Q389 -482 456 -415Q522 -348 522 -234Q522 -119 452 -52Q383 14 262 14Q204 14 156 6Q108 -1 70 -17V-117Q115 -93 160 -81Q206 -69 253 -69Q334 -69 379 -112Q423 -155 423 -234Q423 -312 377 -355Q332 -399 250 -399Q210 -399 173 -390Q135 -381 101 -363Z"],"6":[602,[65,-742,537,14],"M484 -713V-622Q453 -640 418 -650Q384 -659 346 -659Q252 -659 204 -589Q156 -518 156 -381Q179 -430 221 -456Q262 -482 316 -482Q421 -482 479 -417Q537 -353 537 -234Q537 -116 478 -51Q418 14 310 14Q183 14 124 -77Q65 -168 65 -364Q65 -548 136 -645Q207 -742 342 -742Q378 -742 414 -735Q450 -727 484 -713ZM308 -405Q245 -405 209 -359Q173 -314 173 -234Q173 -154 209 -108Q245 -63 308 -63Q374 -63 407 -106Q440 -149 440 -234Q440 -319 407 -362Q374 -405 308 -405Z"],"7":[602,[68,-729,527,0],"M68 -729H527V-687L266 0H163L417 -646H68Z"],"8":[602,[64,-742,538,14],"M301 -346Q235 -346 199 -309Q163 -272 163 -205Q163 -138 199 -100Q236 -63 301 -63Q367 -63 403 -100Q439 -137 439 -205Q439 -272 403 -309Q366 -346 301 -346ZM215 -387Q152 -403 116 -447Q81 -491 81 -553Q81 -640 140 -691Q199 -742 301 -742Q403 -742 462 -691Q521 -640 521 -553Q521 -491 486 -447Q450 -403 387 -387Q460 -371 499 -322Q538 -273 538 -196Q538 -97 475 -42Q412 14 301 14Q189 14 127 -41Q64 -97 64 -195Q64 -273 103 -322Q142 -371 215 -387ZM179 -544Q179 -485 210 -455Q242 -424 301 -424Q360 -424 392 -455Q423 -485 423 -544Q423 -604 392 -635Q361 -666 301 -666Q242 -666 210 -635Q179 -603 179 -544Z"],"9":[602,[62,-742,534,14],"M291 -323Q354 -323 390 -369Q426 -414 426 -494Q426 -574 390 -620Q354 -665 291 -665Q226 -665 192 -622Q159 -579 159 -494Q159 -409 192 -366Q225 -323 291 -323ZM115 -15V-106Q146 -88 181 -78Q215 -69 253 -69Q347 -69 395 -139Q443 -210 443 -347Q420 -298 378 -272Q337 -246 283 -246Q178 -246 120 -311Q62 -376 62 -495Q62 -613 121 -677Q181 -742 289 -742Q416 -742 475 -651Q534 -560 534 -364Q534 -180 463 -83Q392 14 257 14Q221 14 185 7Q149 -1 115 -15Z"],"+":[602,[43,-572,559,-55],"M342 -572V-355H559V-272H342V-55H260V-272H43V-355H260V-572Z"],"-":[602,[174,-314,428,-234],"M174 -314H428V-234H174Z"],"×":[602,[73,-541,529,-85],"M73 -143 244 -313 73 -484 130 -541 301 -370 472 -541 529 -484 358 -313 528 -143 471 -85 301 -256 131 -85Z"],"−":[602,[43,-355,559,-272],"M43 -355H559V-272H43Z"],"A":[602,[18,-729,584,0],"M301 -642 197 -269H405ZM241 -729H361L584 0H482L428 -190H173L120 0H18Z"],"B":[602,[81,-729,555,0],"M180 -348V-81H297Q383 -81 419 -111Q456 -141 456 -210Q456 -281 417 -315Q379 -348 297 -348ZM180 -648V-428H295Q366 -428 398 -456Q430 -483 430 -544Q430 -599 399 -624Q367 -648 295 -648ZM81 -729H297Q409 -729 469 -681Q530 -632 530 -544Q530 -477 498 -438Q466 -400 402 -390Q474 -379 514 -329Q555 -278 555 -200Q555 -101 490 -51Q425 0 297 0H81Z"]},"b":{"0":[602,[60,-742,542,14],"M240 -364Q240 -390 258 -407Q275 -425 301 -425Q327 -425 344 -407Q362 -390 362 -364Q362 -338 344 -321Q327 -303 301 -303Q275 -303 258 -321Q240 -338 240 -364ZM301 -620Q251 -620 228 -559Q205 -498 205 -364Q205 -230 228 -169Q251 -108 301 -108Q351 -108 374 -169Q397 -230 397 -364Q397 -498 374 -559Q351 -620 301 -620ZM60 -364Q60 -553 120 -648Q180 -742 301 -742Q422 -742 482 -648Q542 -554 542 -364Q542 -174 482 -80Q422 14 301 14Q180 14 120 -80Q60 -175 60 -364Z"],"1":[602,[92,-729,554,0],"M92 -127H253V-600L103 -563V-693L254 -729H393V-127H554V0H92Z"],"2":[602,[56,-742,519,0],"M212 -127H519V0H56V-123L134 -206Q273 -354 303 -388Q340 -430 356 -463Q372 -495 372 -527Q372 -576 343 -602Q313 -629 259 -629Q220 -629 172 -614Q124 -598 72 -569V-703Q124 -722 174 -732Q224 -742 270 -742Q386 -742 452 -688Q518 -634 518 -541Q518 -498 504 -460Q489 -423 454 -377Q428 -344 312 -228Q249 -165 212 -127Z"],"3":[602,[61,-742,537,14],"M268 -326H191V-453H268Q322 -453 351 -474Q381 -496 381 -534Q381 -575 351 -597Q322 -620 268 -620Q227 -620 180 -610Q133 -600 83 -580V-711Q133 -726 182 -734Q231 -742 276 -742Q391 -742 456 -692Q520 -642 520 -553Q520 -488 483 -447Q446 -406 377 -393Q455 -379 496 -331Q537 -282 537 -203Q537 -97 469 -42Q401 14 272 14Q217 14 163 5Q110 -4 61 -22V-156Q107 -133 160 -121Q213 -109 272 -109Q331 -109 365 -136Q399 -163 399 -209Q399 -265 365 -296Q331 -326 268 -326Z"],"4":[602,[50,-729,557,0],"M339 -569 155 -281H339ZM326 -729H477V-281H557V-157H477V0H339V-157H50V-297Z"],"5":[602,[70,-729,534,14],"M94 -729H490V-602H211V-467Q229 -474 249 -477Q269 -480 291 -480Q399 -480 467 -412Q534 -343 534 -234Q534 -119 461 -52Q388 14 262 14Q215 14 167 6Q120 -1 70 -17V-147Q110 -127 153 -117Q196 -107 239 -107Q315 -107 354 -139Q394 -172 394 -234Q394 -291 355 -325Q315 -360 250 -360Q211 -360 173 -350Q134 -341 94 -322Z"],"6":[602,[64,-741,548,15],"M314 -365Q267 -365 242 -331Q218 -297 218 -233Q218 -169 242 -135Q267 -101 314 -101Q361 -101 386 -135Q411 -169 411 -233Q411 -297 386 -331Q361 -365 314 -365ZM503 -712V-581Q464 -603 429 -614Q394 -625 361 -625Q283 -625 242 -573Q201 -520 199 -417Q222 -449 258 -465Q293 -481 342 -481Q440 -481 494 -419Q548 -356 548 -242Q548 -120 488 -52Q427 15 318 15Q185 15 124 -74Q64 -164 64 -363Q64 -552 138 -647Q211 -741 359 -741Q393 -741 429 -734Q466 -727 503 -712Z"],"7":[602,[66,-729,527,0],"M66 -729H527V-627L280 0H133L370 -602H66Z"],"8":[602,[63,-742,539,14],"M301 -325Q252 -325 223 -295Q193 -264 193 -214Q193 -164 223 -133Q252 -102 301 -102Q349 -102 379 -133Q409 -165 409 -214Q409 -264 379 -295Q350 -325 301 -325ZM194 -386Q139 -405 110 -446Q81 -487 81 -546Q81 -637 140 -689Q199 -742 301 -742Q403 -742 462 -689Q521 -637 521 -546Q521 -487 493 -447Q464 -406 410 -386Q471 -368 505 -320Q539 -272 539 -205Q539 -100 477 -43Q415 14 301 14Q187 14 125 -43Q63 -100 63 -205Q63 -272 98 -320Q132 -368 194 -386ZM209 -534Q209 -491 234 -466Q258 -441 301 -441Q344 -441 368 -466Q393 -491 393 -534Q393 -577 368 -601Q344 -626 301 -626Q259 -626 234 -601Q209 -576 209 -534Z"],"9":[602,[54,-736,538,19],"M99 -10V-141Q138 -119 173 -108Q208 -97 241 -97Q319 -97 360 -149Q400 -201 403 -305Q380 -273 344 -257Q309 -241 260 -241Q162 -241 108 -303Q54 -366 54 -480Q54 -602 114 -669Q174 -736 284 -736Q417 -736 478 -647Q538 -558 538 -359Q538 -170 464 -75Q391 19 243 19Q209 19 173 12Q136 4 99 -10ZM288 -362Q334 -362 359 -396Q384 -430 384 -494Q384 -558 359 -592Q334 -626 288 -626Q241 -626 216 -592Q191 -558 191 -494Q191 -430 216 -396Q241 -362 288 -362Z"],"+":[602,[32,-582,569,-45],"M359 -582V-372H569V-256H359V-45H243V-256H32V-372H243V-582Z"],"-":[602,[147,-359,455,-217],"M147 -359H455V-217H147Z"],"×":[602,[58,-556,543,-72],"M543 -474 382 -314 543 -153 461 -72 300 -232 140 -72 58 -153 219 -314 58 -474 140 -556 300 -396 461 -556Z"],"−":[602,[32,-372,569,-256],"M32 -372H569V-256H32Z"],"A":[602,[16,-729,586,0],"M301 -597 233 -299H369ZM213 -729H389L586 0H442L397 -180H204L160 0H16Z"],"B":[602,[61,-730,566,0],"M200 -331V-115H296Q365 -115 392 -139Q420 -162 420 -220Q420 -279 391 -305Q362 -331 296 -331ZM200 -615V-446H296Q351 -446 374 -465Q397 -485 397 -530Q397 -575 373 -595Q350 -615 296 -615ZM61 -730H296Q417 -730 479 -684Q540 -638 540 -546Q540 -476 504 -436Q468 -396 398 -390Q481 -382 524 -334Q566 -286 566 -200Q566 -95 502 -47Q439 0 296 0H61Z"]},"H":{"媽":[880,[39,-779,840,16],"M827 -185C835 -188 842 -195 840 -205C834 -215 824 -217 814 -219C810 -244 797 -268 773 -283C749 -298 722 -305 693 -309C656 -315 616 -316 577 -318C581 -347 585 -377 585 -408C604 -414 626 -407 645 -401C654 -404 656 -416 652 -422C645 -435 632 -438 620 -439C608 -440 596 -439 585 -440V-444C610 -466 643 -498 668 -525C681 -539 686 -556 681 -575C672 -590 658 -593 644 -594C624 -595 605 -589 585 -590C584 -609 584 -632 585 -654C583 -658 587 -663 590 -663C620 -664 665 -660 687 -660L715 -665C724 -668 733 -672 741 -679C749 -685 751 -694 752 -703C751 -720 739 -734 726 -744C714 -752 703 -757 691 -760L656 -768C584 -784 500 -782 428 -767C396 -751 367 -729 341 -704C320 -684 299 -662 280 -638L226 -572C219 -582 208 -590 194 -586C188 -577 193 -570 197 -564C200 -562 203 -559 205 -556C207 -554 208 -552 209 -550C179 -511 152 -471 127 -430C109 -458 88 -488 73 -517C68 -526 61 -538 47 -534C41 -532 39 -528 39 -523C38 -519 39 -515 39 -511C59 -470 84 -433 109 -396C90 -360 71 -320 56 -279C52 -267 48 -255 47 -241C45 -231 46 -220 48 -208C50 -197 57 -190 65 -186C74 -182 85 -180 94 -179C118 -181 140 -190 160 -202C182 -216 202 -234 221 -252C231 -243 239 -233 249 -226C261 -217 274 -211 290 -217C293 -224 293 -231 288 -236C278 -240 270 -247 263 -256C255 -264 249 -272 242 -279C270 -320 283 -373 281 -425C279 -471 266 -516 243 -551C281 -600 326 -657 373 -698C392 -715 413 -729 438 -737C501 -747 574 -748 638 -737C664 -733 694 -730 716 -713C720 -708 721 -701 714 -696C701 -690 685 -688 668 -687C638 -686 606 -691 577 -691C559 -683 552 -670 550 -654C549 -648 549 -642 550 -635C550 -629 551 -622 552 -615C553 -602 554 -589 553 -579C537 -575 505 -557 499 -553C481 -540 461 -522 456 -498C457 -490 467 -484 473 -488C496 -513 523 -536 552 -544C553 -520 553 -480 553 -453C551 -449 547 -446 542 -443C537 -440 532 -438 526 -434C525 -433 522 -432 520 -430C512 -425 506 -419 507 -408C513 -396 522 -395 531 -397L543 -401C547 -402 550 -403 553 -403C553 -371 551 -331 550 -316C533 -315 514 -314 497 -318C484 -321 473 -325 463 -333C456 -344 453 -356 452 -369C451 -382 452 -396 454 -410C456 -425 459 -439 460 -452C459 -458 455 -460 451 -461L439 -463C431 -458 427 -451 425 -444C422 -426 418 -407 418 -388C417 -368 419 -348 425 -329C432 -313 443 -303 457 -297C473 -288 491 -285 509 -283C561 -282 617 -286 669 -280C696 -277 722 -272 746 -261C762 -254 776 -236 777 -218C745 -218 714 -214 683 -204C653 -195 622 -182 594 -169C582 -166 569 -167 559 -171C549 -174 539 -179 529 -185C519 -191 509 -197 499 -202C489 -209 480 -211 472 -210C462 -208 453 -201 445 -194L436 -184C429 -176 412 -155 403 -153C385 -173 378 -201 373 -229C370 -234 371 -248 371 -254C371 -263 370 -273 362 -280C353 -281 343 -278 338 -269C335 -232 342 -198 356 -168C359 -163 361 -157 364 -151C370 -141 375 -131 384 -123C390 -118 398 -114 408 -113C418 -119 425 -128 431 -137L448 -162C450 -164 452 -167 455 -169L461 -176C466 -179 470 -181 476 -180C487 -173 498 -164 510 -158C521 -151 533 -143 546 -139C560 -135 575 -133 593 -137C623 -151 653 -163 685 -172C714 -180 743 -184 775 -183C767 -159 752 -136 733 -116C714 -96 690 -78 667 -66C643 -53 615 -40 586 -30C561 -21 535 -15 509 -14C491 -13 474 -15 457 -20C440 -25 416 -36 403 -49C394 -58 388 -69 374 -73C366 -73 365 -61 367 -56C377 -35 398 -20 415 -6C441 10 470 16 499 16C542 17 587 4 624 -9C665 -24 709 -49 745 -81C777 -110 802 -145 812 -185ZM222 -522C235 -494 245 -461 247 -427C250 -384 242 -340 220 -306C192 -336 169 -368 147 -399C168 -443 195 -482 222 -522ZM130 -366C152 -336 174 -306 198 -277C183 -261 167 -246 150 -234C133 -223 115 -216 95 -214C90 -215 84 -219 83 -224C82 -246 89 -265 96 -285C105 -314 117 -339 130 -366ZM647 -560C649 -559 651 -550 647 -544C637 -530 624 -515 612 -503L587 -479C587 -497 586 -536 586 -556C605 -561 627 -564 647 -560Z"],"幫":[780,[46,-833,732,64],"M515 -539C507 -549 503 -563 498 -573C494 -582 490 -589 479 -592C464 -581 471 -571 475 -550C478 -537 488 -525 497 -514C515 -494 537 -482 559 -473C577 -465 598 -471 612 -483C626 -501 631 -524 633 -547C634 -568 632 -591 632 -611C631 -653 631 -724 633 -765C648 -768 664 -768 679 -768C696 -769 712 -769 728 -773C736 -780 731 -790 725 -794C710 -798 694 -798 678 -797C664 -797 649 -795 636 -796L639 -817C637 -825 627 -828 620 -825C615 -819 611 -813 609 -807L603 -792C537 -786 477 -770 418 -747C397 -733 385 -715 375 -695C366 -678 359 -659 352 -640C346 -621 340 -603 330 -586C317 -563 304 -539 289 -516C274 -493 256 -470 234 -452C232 -449 226 -450 226 -453C224 -470 226 -487 230 -504L240 -551C256 -562 278 -579 288 -587C296 -594 298 -604 288 -611C280 -609 272 -606 265 -604C255 -603 247 -604 239 -608C230 -601 227 -595 223 -586L212 -562C169 -536 104 -489 48 -441C44 -433 48 -423 54 -418C65 -416 72 -422 79 -429L88 -439L97 -447C133 -473 168 -501 202 -523C197 -500 193 -474 195 -451C196 -438 200 -424 215 -418C222 -413 232 -417 239 -421C287 -462 320 -515 347 -568C356 -586 363 -605 370 -624C377 -644 384 -662 394 -680C402 -695 415 -709 430 -721C485 -741 542 -757 601 -761L599 -639C598 -605 604 -538 591 -509C583 -500 574 -501 564 -505C544 -512 528 -522 515 -539ZM700 -211C705 -219 707 -228 704 -239C699 -251 685 -256 675 -258C643 -260 612 -257 582 -251C553 -246 526 -239 499 -232C499 -238 500 -243 502 -249C503 -257 505 -264 505 -272C503 -279 492 -282 488 -277C476 -261 470 -240 468 -221C430 -206 393 -190 358 -167C335 -153 314 -136 303 -112C279 -123 255 -135 233 -150C215 -163 198 -177 182 -193C178 -196 183 -203 188 -206C194 -209 203 -212 210 -216C218 -220 225 -226 227 -237C211 -235 198 -235 185 -232C172 -230 160 -225 151 -214C142 -198 151 -181 158 -169C177 -151 197 -136 219 -121C245 -103 273 -88 302 -77C312 -71 319 -71 324 -75C329 -78 331 -85 331 -90C330 -102 336 -117 346 -124C383 -152 425 -172 467 -187C468 -142 466 -87 462 -37C459 -3 452 28 440 58C440 63 451 66 456 63C474 41 483 18 488 -7C493 -33 494 -60 497 -87C538 -96 577 -113 613 -135C638 -151 661 -169 683 -191C689 -197 694 -204 700 -211ZM554 -338C566 -340 566 -352 563 -358C560 -367 553 -378 542 -383C545 -396 549 -409 549 -422C549 -436 544 -448 533 -457C510 -471 480 -464 459 -458C447 -452 434 -447 430 -433C433 -426 440 -422 446 -420L471 -429C479 -432 486 -434 494 -434C500 -435 506 -434 512 -431C523 -420 518 -401 514 -388C476 -384 441 -373 409 -355C410 -380 411 -407 415 -433C415 -445 414 -454 407 -464C402 -471 393 -477 385 -479C406 -504 430 -526 458 -545C453 -558 437 -562 427 -557C400 -537 376 -513 354 -487C328 -455 305 -420 287 -386C284 -381 284 -373 291 -367C301 -366 306 -373 312 -379C330 -406 346 -434 368 -458C375 -456 381 -448 385 -440C382 -401 378 -357 377 -316C378 -306 377 -294 377 -283C378 -272 381 -262 394 -256C403 -262 405 -270 407 -280C417 -274 428 -270 440 -272C460 -275 479 -285 494 -299C511 -314 524 -335 533 -355C540 -351 548 -344 554 -338ZM158 -596C183 -618 210 -637 238 -652C266 -667 297 -679 329 -687C330 -704 312 -709 300 -707C283 -703 269 -698 254 -691C241 -686 228 -680 214 -673C218 -684 219 -696 220 -707C221 -719 221 -732 225 -744C248 -749 268 -754 294 -756C310 -758 305 -775 297 -783C283 -784 271 -783 260 -781C250 -779 239 -777 229 -776C230 -782 232 -788 234 -794C236 -801 238 -808 238 -816C237 -820 236 -824 234 -827C232 -831 228 -834 221 -833C210 -824 205 -813 203 -801L198 -767C161 -754 121 -743 83 -726C71 -721 72 -700 86 -698C106 -703 124 -711 143 -718C160 -725 177 -731 194 -735C191 -710 188 -688 183 -665C178 -659 170 -650 162 -642L141 -620C133 -609 148 -589 158 -596ZM665 -229C669 -229 668 -224 666 -221C646 -196 620 -175 595 -159C565 -139 533 -124 499 -113C500 -137 500 -173 500 -199C529 -208 559 -217 590 -222C615 -226 639 -229 665 -229ZM424 -332C449 -343 473 -353 499 -355C493 -343 484 -329 474 -319C465 -310 456 -302 444 -301C429 -299 415 -304 409 -317C409 -324 417 -328 424 -332ZM558 -610C567 -608 572 -617 571 -623C569 -632 564 -639 559 -646C549 -659 537 -670 526 -678C515 -689 501 -696 488 -696C471 -695 464 -685 458 -668C458 -661 467 -656 473 -661C476 -667 481 -672 486 -669C503 -663 509 -654 521 -639C531 -627 546 -613 558 -610Z"],"你":[800,[33,-786,745,7],"M726 -230C731 -224 739 -230 741 -235C746 -242 746 -250 744 -257C742 -263 739 -270 738 -276C719 -305 696 -327 670 -345C640 -366 608 -382 576 -396L573 -603C597 -607 622 -615 644 -627C666 -640 685 -657 698 -679C709 -697 706 -723 696 -739C683 -760 662 -767 640 -767C583 -767 531 -744 486 -711C445 -680 410 -639 382 -596C377 -625 378 -654 383 -682C389 -713 398 -742 406 -772C406 -779 399 -787 390 -786C385 -783 379 -782 376 -776C356 -722 342 -663 348 -599C350 -581 350 -563 366 -551C371 -548 379 -545 386 -550C415 -600 455 -651 504 -686C544 -715 591 -735 642 -734C655 -734 669 -726 673 -712C674 -702 674 -692 668 -685C634 -646 589 -633 540 -620C541 -531 543 -329 544 -232C544 -199 544 -127 545 -89C546 -67 541 -46 525 -33C512 -22 489 -22 473 -26C454 -30 437 -41 424 -57C419 -63 410 -59 412 -51C417 -34 431 -21 445 -11C470 7 508 12 537 0C561 -10 574 -35 576 -58C584 -156 577 -265 577 -367C622 -344 665 -315 701 -272C712 -259 715 -242 726 -230ZM263 -361C268 -376 270 -388 264 -400C249 -363 238 -332 224 -302C211 -272 194 -243 169 -218C168 -217 165 -218 164 -220C161 -287 168 -356 174 -425C170 -433 165 -438 155 -437C147 -432 141 -425 134 -418C125 -407 115 -400 104 -392C94 -385 82 -379 70 -380C67 -382 65 -386 66 -389C92 -443 133 -492 177 -539C185 -550 197 -556 207 -564C218 -572 228 -581 230 -598C226 -604 220 -609 212 -608C172 -582 136 -548 105 -510C79 -478 56 -444 37 -411C32 -397 33 -385 35 -376C39 -365 44 -354 59 -349C86 -349 108 -362 126 -378L139 -389C133 -331 130 -270 130 -211C130 -199 132 -183 146 -175C160 -171 169 -180 180 -186C202 -209 219 -235 232 -263C246 -294 256 -328 263 -361ZM350 -144C391 -182 420 -225 443 -270C468 -319 484 -372 499 -425C503 -434 500 -440 492 -442C453 -373 424 -305 385 -237C377 -224 367 -211 357 -197C348 -184 338 -169 334 -152C337 -145 343 -144 350 -144Z"],"對":[800,[44,-798,750,28],"M280 -398C303 -415 323 -435 341 -457C352 -470 387 -522 394 -540C396 -547 396 -554 389 -560C382 -561 372 -561 368 -555C356 -527 338 -499 317 -474C297 -450 273 -428 248 -409C240 -407 232 -408 228 -415C220 -426 220 -437 225 -449C229 -461 237 -472 242 -484C252 -497 264 -514 277 -527C288 -538 300 -547 314 -551C324 -555 336 -556 345 -559C352 -562 357 -568 358 -579C354 -583 349 -586 346 -587C336 -588 326 -584 317 -582C341 -601 365 -622 388 -641C401 -652 412 -666 413 -683C412 -693 410 -705 400 -712C386 -722 370 -723 355 -721C341 -719 327 -715 315 -712C315 -725 319 -738 319 -750C319 -760 317 -770 309 -779C306 -780 302 -781 298 -781C294 -781 290 -780 288 -776C286 -766 285 -757 285 -747C284 -732 284 -717 282 -701C256 -692 231 -681 207 -672C206 -705 203 -735 199 -767C196 -774 194 -783 189 -789C185 -794 179 -798 170 -798C165 -795 161 -790 161 -784C167 -770 170 -755 172 -740C176 -714 176 -686 175 -659C142 -647 119 -646 94 -651C84 -653 75 -658 62 -661C57 -662 52 -662 46 -658C43 -652 43 -644 48 -640C63 -630 79 -623 96 -621C115 -617 135 -619 154 -624C168 -628 168 -627 179 -629C180 -614 183 -597 189 -583C193 -580 196 -575 199 -570C203 -566 208 -562 217 -563C223 -565 224 -572 223 -577C212 -596 208 -617 208 -640C230 -649 253 -659 275 -665C266 -626 254 -588 236 -553C192 -534 150 -511 110 -484L102 -481C99 -480 95 -479 92 -477C85 -475 79 -470 81 -459C89 -452 96 -449 103 -449C110 -450 118 -453 125 -458C130 -461 135 -465 140 -469C170 -487 199 -504 231 -518C212 -494 197 -468 191 -437C186 -412 198 -391 216 -383C182 -361 148 -344 111 -327C104 -317 107 -309 113 -305C121 -300 134 -301 144 -305C161 -311 182 -323 190 -328C218 -344 248 -362 267 -370C268 -369 273 -372 275 -371C277 -370 277 -361 277 -360C276 -341 273 -318 272 -296C237 -282 197 -263 163 -243L128 -222C116 -215 105 -206 96 -194C93 -186 94 -175 104 -170C159 -153 213 -132 265 -106C255 -88 243 -72 237 -52C240 -44 248 -39 255 -39C263 -39 270 -45 274 -52C312 -124 353 -196 402 -260C446 -317 496 -368 556 -409C587 -430 621 -449 657 -458C654 -410 656 -349 656 -296C656 -260 660 -225 662 -190C665 -155 666 -120 662 -86C653 -54 625 -23 593 -11C563 1 526 -4 498 -19C469 -34 443 -63 426 -94C420 -98 411 -92 415 -86C426 -54 447 -23 474 -2C495 14 520 24 547 27C579 30 610 23 637 4C674 -23 696 -53 699 -112C690 -231 683 -349 690 -470C708 -475 727 -478 746 -485C750 -490 751 -495 748 -502C743 -507 737 -509 731 -509C716 -510 704 -506 691 -502C692 -514 696 -528 694 -541C694 -551 690 -560 681 -566C676 -569 671 -568 666 -563C664 -555 663 -545 662 -534C660 -518 659 -501 658 -492C594 -470 533 -430 478 -380C441 -346 407 -307 377 -267C380 -294 369 -308 354 -312C338 -316 319 -310 302 -307C305 -324 309 -352 310 -366C313 -378 310 -386 305 -391C300 -396 291 -398 280 -398ZM142 -191C180 -220 223 -243 267 -261C265 -226 264 -187 262 -143C243 -153 222 -162 202 -169C181 -177 161 -183 142 -191ZM562 -174C568 -173 574 -172 577 -174C581 -175 583 -179 582 -186C566 -203 551 -217 538 -233C529 -247 518 -265 510 -281C504 -292 497 -299 481 -302C471 -302 471 -291 472 -283C486 -260 497 -235 514 -214C527 -198 541 -183 562 -174ZM375 -690C377 -687 376 -682 375 -679C369 -666 361 -656 352 -647C328 -623 306 -603 281 -583C293 -613 304 -645 310 -678C332 -684 351 -693 375 -690ZM339 -282C348 -280 347 -273 346 -266C333 -229 314 -196 296 -163C296 -199 298 -237 302 -273C310 -276 328 -284 339 -282Z"],"過":[840,[45,-800,804,17],"M733 -398C728 -418 709 -441 688 -448C658 -457 630 -456 602 -450C582 -445 534 -428 511 -418C512 -465 516 -507 522 -544C523 -551 529 -558 540 -561C548 -564 565 -564 578 -564C574 -537 568 -506 561 -473C561 -470 570 -461 574 -470C601 -523 613 -584 617 -647C619 -682 599 -715 570 -729C548 -740 523 -742 499 -738C475 -735 451 -726 431 -714C428 -731 425 -747 423 -763C420 -773 415 -782 409 -790C404 -796 398 -801 386 -800C380 -796 380 -788 383 -784C392 -764 397 -741 399 -718C402 -694 401 -669 404 -646C409 -610 407 -572 407 -535C407 -497 410 -461 422 -427C426 -417 434 -406 441 -403C448 -399 454 -404 453 -412C442 -432 438 -455 437 -479C434 -546 439 -615 433 -682C452 -695 475 -705 499 -709C516 -711 533 -710 550 -703C567 -696 584 -678 585 -658C586 -641 584 -620 582 -596C562 -599 543 -599 516 -591C507 -589 493 -574 491 -561C483 -519 480 -468 480 -406C466 -396 449 -387 433 -377C416 -367 398 -356 383 -343C363 -327 347 -308 337 -284L310 -397C309 -408 315 -415 323 -421C325 -423 331 -426 336 -429C341 -433 346 -438 349 -444C325 -448 302 -445 286 -431C276 -422 277 -409 277 -397C296 -310 317 -223 336 -136C338 -128 346 -123 354 -122C360 -125 365 -128 366 -134C359 -167 352 -200 355 -234C356 -254 364 -274 376 -291C391 -311 410 -329 431 -340C443 -327 446 -311 448 -295C450 -281 450 -266 452 -250C453 -235 456 -219 465 -205C471 -200 480 -202 485 -207C498 -200 511 -200 523 -202C540 -206 556 -216 569 -227C575 -233 580 -239 585 -246C602 -265 614 -286 610 -313C605 -323 597 -337 583 -338C560 -340 539 -331 521 -317C504 -303 491 -285 481 -268C480 -299 475 -330 450 -353C487 -377 526 -396 567 -408C602 -419 640 -428 677 -419C692 -412 703 -396 703 -380C694 -301 666 -230 615 -169C595 -145 569 -132 541 -129C533 -128 511 -128 491 -133C513 -106 539 -102 563 -107C603 -116 634 -140 657 -170C672 -190 684 -213 695 -236C705 -259 713 -282 721 -303C723 -319 728 -334 732 -349C735 -364 737 -380 733 -398ZM206 -524C203 -536 182 -554 171 -563C140 -587 110 -614 83 -643C72 -652 53 -642 56 -627C57 -621 62 -616 66 -611L78 -600C91 -588 105 -574 120 -563L140 -548L153 -536C162 -527 170 -520 170 -508C171 -497 190 -499 195 -503L204 -511C206 -515 207 -518 206 -524ZM804 -130C806 -136 798 -139 794 -136L763 -107C752 -97 741 -89 730 -80C681 -43 620 -22 557 -18C465 -12 368 -39 294 -76C263 -92 231 -111 201 -131C171 -151 142 -171 113 -188L150 -216C164 -227 177 -240 184 -250C196 -268 203 -288 205 -309C207 -330 202 -352 189 -371C162 -411 128 -426 73 -438C62 -440 56 -434 53 -427C51 -419 55 -407 67 -406C112 -400 149 -375 160 -358C170 -343 174 -326 174 -312C174 -299 169 -286 162 -276C153 -263 141 -250 130 -241L97 -214C91 -209 84 -205 76 -201L54 -190C48 -188 45 -183 45 -178C45 -174 48 -169 53 -168C62 -167 73 -167 84 -165C94 -164 103 -162 108 -158C171 -113 232 -71 298 -39C351 -14 407 5 469 13C533 21 598 16 655 -6C715 -30 767 -70 804 -130ZM582 -300C575 -273 553 -247 529 -231C518 -225 503 -224 492 -228C493 -234 496 -240 499 -246L511 -266C527 -286 549 -300 571 -306C579 -308 581 -304 582 -300Z"],"了":[600,[139,-671,410,-74],"M405 -589C409 -604 411 -618 409 -630C407 -644 399 -654 381 -662C361 -672 336 -673 313 -670C251 -661 195 -643 139 -616C139 -599 154 -595 165 -595C207 -608 246 -624 288 -631C309 -635 332 -640 352 -635C359 -634 366 -631 371 -625C375 -618 374 -614 372 -606C368 -586 361 -568 352 -550C344 -532 335 -513 328 -495C326 -487 324 -480 323 -472C321 -465 322 -456 326 -448C347 -412 359 -368 362 -324C365 -281 363 -238 348 -199L335 -166C329 -155 323 -144 316 -135C304 -120 290 -111 270 -109C248 -106 229 -122 219 -141C185 -209 184 -291 190 -372C187 -382 174 -389 168 -377C153 -295 146 -194 190 -121C206 -93 236 -74 269 -74C309 -73 343 -105 360 -138C385 -187 399 -246 399 -304C399 -338 393 -373 383 -404C379 -415 374 -427 369 -437C365 -448 361 -458 360 -469C365 -489 374 -509 382 -528C391 -548 399 -568 405 -589Z"]}};
+</script>
+<script>
+/* 差一號（好玩版）｜美術：從原版的 art.js 搬過來，畫法一筆都沒改，只拿掉這版用不到的東西。
+   單位＝舞台座標（畫面寬 1080）。貼圖都是離屏畫好，動的時候只貼。 */
+'use strict';
+(function(){
+const D=window.D1,V=D.V,mk=D.mk,T=Math.PI*2;
+const S=D.STYLE={            // 基準：提案/定稿/差一號
+  paper:'#F2EEE3',ink:'#1A1A1A',red:'#E0301E',blue:'#2743A6',yellow:'#FFE100',
+  desk:'#e7e1d3',          // 第一段的空白桌面
+  dot:6,                   // 大數字一顆墨點多大（粗點陣，看得到一顆一顆）
+  dotHead:4.25,            // 抬頭、任務大字的墨點
+  dotR:.535,               // 墨點半徑比例，超過 .5 才會連成一片又留針孔
+  miss:.18,                // 熱感頭缺墨：橫條最淡可以淡多少
+  line:8,                  // 線稿外框粗細
+  wallScale:1,             // 紙牆解析度比例
+  wallInk:.14,             // 紙牆每張隨機壓暗的上限
+  shSoft:.6, shInk:1.45,   // 影子：越小越實、越大越黑
+  tooth:[9,6]              // 鋸齒間距、深度
+};
+const hex=(h,a)=>{const n=parseInt(h.slice(1),16);return[(n>>16)/255,(n>>8&255)/255,(n&255)/255,a===undefined?1:a]};
+D.RED=hex(S.red);D.BLUE=hex(S.blue);D.INK=hex(S.ink);D.YEL=hex(S.yellow);D.PAPER=hex(S.paper);D.hex=hex;
+const A=D.A={},rgba=(h,a)=>{const c=hex(h);return`rgba(${c[0]*255|0},${c[1]*255|0},${c[2]*255|0},${a})`};
+
+/* ───────── 字：外框資料畫成路徑，不用裝置字型 ───────── */
+const cache={};
+function glyph(f,ch){const k=f+ch;if(cache[k])return cache[k];
+  const d=D.GLYPH[f][ch];if(!d){console.error('缺字',f,ch);return cache[k]={w:1000,b:[0,0,0,0],p:new Path2D()}}
+  return cache[k]={w:d[0],b:d[1],p:new Path2D(d[2])}}
+const isA=c=>c.charCodeAt(0)<127||c==='×'||c==='−';
+const face=(f,c)=>isA(c)?(f==='B'||f==='K'?'b':f==='M'?'m':f):f;
+A.width=(s,size,f,tr)=>{let w=0;for(const c of s)w+=c===' '?size*.602:glyph(face(f||'M',c),c).w*size/1000+(tr||0);return w-(tr||0)};
+A.txt=(g,s,x,y,size,o)=>{o=o||{};const f=o.f||'M',tr=o.tr||0;const w=A.width(s,size,f,tr);if(o.a==='r')x-=w;else if(o.a==='c')x-=w/2;
+  g.save();g.fillStyle=o.c||S.ink;if(o.al)g.globalAlpha*=o.al;
+  for(const c of s){if(c===' '){x+=size*.602+tr;continue}const G=glyph(face(f,c),c);g.save();g.translate(x,y);g.scale(size/1000,size/1000);g.fill(G.p);
+    if(o.bold){g.lineWidth=o.bold;g.lineJoin='round';g.strokeStyle=o.c||S.ink;g.stroke(G.p)}g.restore();x+=G.w*size/1000+tr}
+  g.restore();return x};
+/* 一個字塞進指定的框（用墨色實際邊界對齊，兩套字才會一樣高） */
+A.fit=(g,ch,f,x,y,w,h)=>{const G=glyph(f,ch),b=G.b;g.save();g.translate(x,y);g.scale(w/(b[2]-b[0]),h/(b[3]-b[1]));g.translate(-b[0],-b[1]);g.fill(G.p);g.restore()};
+
+/* ───────── 大數字：44×150 格的切角點陣字，肩和腰都是斜切一刀 ───────── */
+A.DIG={
+ '0':'M0 16L10 0H34L44 16V134L34 150H10L0 134ZM14 21V129H30V21Z',
+ '1':'M19 0H33V150H19V34L6 47V23Z',
+ '2':'M0 16L10 0H34L44 16V60L14 118V129H44V150H0V112L30 55V21H14V44H0Z',
+ '3':'M0 16L10 0H34L44 16V60L36 73L44 86V134L34 150H10L0 134V106H14V129H30V84H10V63H30V21H14V44H0Z',
+ '4':'M25 0H39V91H44V115H39V150H26V115H0V91ZM26 42L12 91H26Z',
+ '5':'M0 0H44V21H14V58H34L44 74V134L34 150H10L0 134V106H14V129H30V79H0Z',
+ '6':'M0 16L10 0H34L44 16V44H30V21H14V58H34L44 74V134L34 150H10L0 134ZM14 79V129H30V79Z',
+ '7':'M0 0H44V32L25 150H10L29 21H0Z',
+ '8':'M0 16L10 0H34L44 16V60L36 73L44 86V134L34 150H10L0 134V86L8 73L0 60ZM14 21V63H30V21ZM14 84V129H30V84Z',
+ '9':'M44 134L34 150H10L0 134V106H14V129H30V92H10L0 76V16L10 0H34L44 16ZM14 21V71H30V21Z',
+ 'B':'M0 0H34L44 16V60L36 73L44 86V134L34 150H0ZM14 21V63H30V21ZM14 84V129H30V84Z',
+ '-':'M6 66H38V84H6Z'};
+const dig={};A.digit=(g,ch,x,y,w,h)=>{g.save();g.translate(x,y);g.scale(w/44,h/150);g.fill(dig[ch]||(dig[ch]=new Path2D(A.DIG[ch])),'evenodd');g.restore()};
+
+/* ───────── 紙：乾淨的米白，一道斜光，撕過的毛邊 ───────── */
+A.edge=(g,w,h,top,bot,r)=>{const[st,am]=S.tooth,n=Math.round(w/st/2)*2;g.beginPath();
+  if(top==='teeth')for(let i=0;i<=n;i++)g.lineTo(i*w/n,(i%2?0:am)+r()*2);
+  else if(top==='rough')for(let i=0;i<=n;i++)g.lineTo(i*w/n,r()*5);
+  else{g.moveTo(0,0);g.lineTo(w,0)}
+  if(bot==='teeth')for(let i=n;i>=0;i--)g.lineTo(i*w/n,h-(i%2?0:am)-r()*3);else{g.lineTo(w,h);g.lineTo(0,h)}
+  g.closePath()};
+A.paper=(g,w,h,o)=>{o=o||{};const r=D.rng(o.seed||3);g.save();A.edge(g,w,h,o.top||'rough',o.bot||'teeth',r);g.fillStyle=o.col||S.paper;g.fill();g.clip();
+  const l=g.createLinearGradient(0,0,w,h*.12);['rgba(26,26,26,.145)','rgba(255,255,255,.27)','rgba(255,255,255,0)','rgba(26,26,26,.04)','rgba(255,255,255,.27)'].forEach((q,i)=>l.addColorStop(i/4,q));
+  g.globalAlpha=o.shade===undefined?1:o.shade;g.fillStyle=l;g.fillRect(0,0,w,h);g.globalAlpha=1;
+  if(!o.keep)g.restore()};
+/* ───────── 油墨：先縮成一格一格，再一顆一顆印；有些橫排缺墨 ───────── */
+A.ink=(g,x,y,w,h,col,z,fn,o)=>{o=o||{};const r=D.rng(o.seed||19),W=Math.max(1,Math.round(w/z)),H=Math.max(1,Math.round(h/z)),zx=w/W,zy=h/H,c=mk(W,H),b=c.getContext('2d',{willReadFrequently:true});
+  b.scale(c.width/w,c.height/h);b.fillStyle=b.strokeStyle='#000';fn(b);const d=b.getImageData(0,0,c.width,c.height).data,px=Math.abs(g.getTransform().a)*z,R=S.dotR+D.clamp((5-px)/3)*.022; // 墨點在螢幕上很小時印飽一點點
+  g.save();g.fillStyle=col;const ga=g.globalAlpha;
+  for(let j=0;j<H;j++){const f=Math.pow(r(),12)*S.miss*(o.fade===undefined?1:o.fade);for(let i=0;i<W;i++)if(d[(j*c.width+i)*4+3]>108){g.globalAlpha=ga*(.99-r()*.06-f);g.beginPath();g.arc(x+(i+.5)*zx,y+(j+.5)*zy,z*(R+r()*.06),0,T);g.fill()}}
+  g.restore();c.width=c.height=0};
+/* 任務字、問句：大字印成點陣，一個字大約 38 格高才看得清筆畫 */
+A.big=(g,s,x,y,size,o)=>{o=o||{};const f=o.f||'K',w=A.width(s,size,f,o.tr),x0=o.a==='c'?x-w/2:o.a==='r'?x-w:x;
+  A.ink(g,x0-4,y-size*.95,w+8,size*1.25,o.c||S.ink,o.dot||D.clamp(size/38,2.5,S.dotHead),b=>A.txt(b,s,4,size*.95,size,{f,tr:o.tr}),o);return w};
+/* ───────── 小元件：條碼、方塊碼（亂數，掃不出東西）、虛線 ───────── */
+A.bars=(g,x,y,w,h,r)=>{g.save();g.fillStyle=S.ink;for(let i=0;i<w-1;){const b=Math.min(w-i,(1+Math.floor(r()*4))*w/95);g.fillRect(x+i,y,b,h*(.85+r()*.15));i+=b+w/56}g.restore()};
+A.code=(g,x,y,z,r,n)=>{n=n||17;g.save();g.fillStyle=S.ink;for(let j=0;j<n;j++)for(let i=0;i<n;i++)if(r()<.47)g.fillRect(x+i*z,y+j*z,z+.15,z+.15);g.restore()};
+A.dash=(g,x,y,w,o)=>{const st=24,l=15,n=Math.round((w+st-l)/st),s=(w-l)/(n-1);g.save();g.fillStyle=(o&&o.c)||S.ink;for(let i=0;i<n;i++)g.fillRect(x+i*s,y,l,4);g.restore()};
+const small=(g,s,x,y,z,o)=>A.txt(g,s,x,y,z||24,Object.assign({bold:26},o));  // 小字：實心，不點陣
+
+/* ───────── 紙牆 ───────── */
+const SW=290,SH=510,WALLN=10;
+const ITEMS=[[['茶葉蛋','13'],['停車','40']],[['大杯微糖','55'],['加購襪子','49']]];
+A.slip=[];for(let i=0;i<WALLN;i++)A.slip.push(D.tex(SW,SH,(g)=>{const r=D.rng(90+i*7);A.paper(g,SW,SH,{seed:20+i,keep:1});
+  g.globalAlpha=[.86,.32,.62,.84,.45,.76,.24,.62,.54,.80][i];                       // 有新有舊，深淺拉開
+  if(i%4===3){ITEMS[i>>2].forEach((q,j)=>{small(g,q[0],24,36+j*34,27);small(g,q[1],SW-24,36+j*34,28,{a:'r'})});A.bars(g,23,88,244,42,r);A.code(g,24,150,6,r);A.code(g,SW-24-102,150,6,r)}
+  else{A.txt(g,'AB−00000'+['481','483','492',0,'483','481','082',0,'472','483'][i],14,66,39,{f:'B'});A.bars(g,19,83,250,39,r);A.code(g,22,139,6,r);A.code(g,165,139,6,r)}
+  for(let j=0;j<10;j++){A.bars(g,17,275+j*20,65+r()*70,9,r);A.bars(g,220,275+j*20,47,9,r)}
+  g.restore()},{q:1}));
+A.wallList=()=>{const r=D.rng(158),L=[];const x0=V.X0-60,x1=V.X1+60,cx=168,cy=196;
+  for(let y=-150;y<V.H+120;y+=cy)for(let x=x0;x<x1+cx*.6;x+=cx)L.push({x:x+(r()-.5)*110,y:y+(r()-.5)*130+60,a:(r()-.5)*1.1,k:r()*WALLN|0,t:r()});
+  for(let i=L.length-1;i>0;i--){const j=r()*(i+1)|0;[L[i],L[j]]=[L[j],L[i]]}return L};
+function paintWall(g,t){const L=A.wallList();g.translate(-V.X0,0);g.fillStyle=S.paper;g.fillRect(V.X0,0,t.w,V.H);
+  const sc=g.getTransform().a,spr=A.slip.map(s=>{const c=mk(SW*sc,SH*sc),b=c.getContext('2d');b.scale(c.width/SW,c.height/SH);s.draw(b);return c});
+  const sh=mk(200,300),q=sh.getContext('2d');q.shadowColor='#1a1a1a';q.shadowBlur=9;q.shadowOffsetX=1000;q.fillRect(-1000+28,28,144,244);
+  for(const o of L){const l=5+o.t*18;g.save();g.translate(o.x,o.y);g.rotate(o.a);g.globalAlpha=.66;g.drawImage(sh,-SW/2-SW*.194-l*.31,-SH/2-SH*.115+l*.48,SW*1.389,SH*1.23);g.globalAlpha=1;
+    g.drawImage(spr[o.k],-SW/2,-SH/2,SW,SH);g.fillStyle=rgba(S.ink,o.t*S.wallInk);g.fillRect(-SW/2+1,-SH/2+4,SW-2,SH-11);g.restore()}
+  spr.forEach(c=>c.width=0)}
+A.size=()=>{D.free(A.wall);A.wall=D.tex(V.X1-V.X0,V.H,paintWall,{q:S.wallScale,max:1})};
+/* 光：左上亮、右下與兩側沉下去，主角才跳得出來 */
+A.vig=D.tex(200,200,g=>{let l=g.createLinearGradient(0,0,200,200);l.addColorStop(0,'rgba(60,50,34,0)');l.addColorStop(.6,'rgba(60,50,34,0)');l.addColorStop(1,'rgba(50,41,27,.10)');g.fillStyle=l;g.fillRect(0,0,200,200)},{q:1});
+A.edgeSh=D.tex(90,8,g=>{const l=g.createLinearGradient(0,0,90,0);l.addColorStop(0,'rgba(26,26,26,.62)');l.addColorStop(.35,'rgba(26,26,26,.26)');l.addColorStop(1,'rgba(26,26,26,0)');g.fillStyle=l;g.fillRect(0,0,90,8)});
+A.side=D.tex(64,64,g=>{const l=g.createLinearGradient(0,0,64,0);l.addColorStop(0,'rgba(26,26,26,0)');l.addColorStop(.35,'rgba(26,26,26,.07)');l.addColorStop(1,'rgba(26,26,26,.34)');g.fillStyle=l;g.fillRect(0,0,64,64)});
+
+/* ───────── 紅筆：粗、快、大膽；進度存在紅色頻道，可以一筆一筆寫出來 ───────── */
+function flat(d){const e=document.createElementNS('http://www.w3.org/2000/svg','path');return d.split('M').slice(1).map(p=>{e.setAttribute('d','M'+p);const n=e.getTotalLength(),m=Math.max(2,Math.ceil(n/2)),o=[];for(let i=0;i<=m;i++){const q=e.getPointAtLength(n*i/m);o.push([q.x,q.y])}return o})}
+A.stroke=(g,pts,w,p0,p1,r,press)=>{const n=pts.length;g.save();g.lineCap=g.lineJoin='round';g.globalCompositeOperation='darken'; // 重疊處保留先寫的那筆
+  for(let i=1;i<n;i++){const t=i/(n-1);g.strokeStyle=`rgb(${(p0+(p1-p0)*t)*250|0},0,0)`;g.lineWidth=w*(press?press(t):(.8+.34*Math.sin(t*4)+r()*.085)*(1-.85*Math.pow(t,7)));g.beginPath();g.moveTo(pts[i-1][0],pts[i-1][1]);g.lineTo(pts[i][0],pts[i][1]);g.stroke()}g.restore()};
+/* 圈：就是兩筆，碰到數字沒關係 */
+A.circleTex=sx=>{const w=382*sx+36,h=1130;return D.tex(w,h,g=>{const r=D.rng(5);
+  for(let k=0;k<2;k++){const P=[];for(let i=0;i<300;i++){const t=i*.023-1.9;P.push([w/2+sx*((168+k*10)*Math.cos(t)+7*Math.sin(t*3)+k*6),h/2+(532-k*20)*Math.sin(t)+7*Math.cos(t*4)])}
+    A.stroke(g,P,1,k*.5,k*.5+.5,r,q=>12+7*Math.sin((q*6.9-1.9)*2+.7)+r()*3)}})};
+/* 手寫筆畫（沿用提案的筆跡），每字局部座標約 130×135 */
+const HW={
+ '差':['M36 5l9 13|9','M89 1L73 23|9','M18 32Q65 26 109 24|9','M28 52L99 44|9','M7 76Q55 65 124 62|9','M63 31Q54 96 1 122|11','M48 91L107 82|9','M77 89L72 120|9','M25 128Q75 116 126 117|9'],
+ '一':['M4 77Q50 66 116 63|12'],
+ '號':['M4 27L7 58|8','M5 28L41 21L37 49L8 54|8','M0 75L45 67|8','M19 75L9 94L38 88Q33 143 17 121|8','M86 2L85 33|8','M87 16L114 11|8','M57 39L129 28L121 46|8','M57 38Q60 101 41 131|8','M64 63L111 53|8','M83 40Q73 95 116 69L118 62|8','M79 89Q77 118 58 131|8','M102 85Q89 145 131 118L131 107|8'],
+ '又':['M14 26Q58 20 99 17Q86 84 4 128|10','M26 47Q62 98 122 122|11'],
+ '_':['M8 163Q207 137 387 149|6','M118 163Q270 149 358 155|3']};
+HW['一'].push('M8 81Q62 70 120 66|4');
+A.noteTex=chars=>{const adv={'差':146,'一':130,'號':140,'又':140},w0=[...chars].reduce((s,c)=>s+adv[c],0),k=1.17,tilt=.079,up=w0*k*tilt+10,t=D.tex(w0*k+44,176*k+up,g=>{
+    const r=D.rng(31),L=[];let x=0;for(const c of chars){const a=c==='差'?-.035:c==='號'?.04:0,co=Math.cos(a),si=Math.sin(a);for(const s of HW[c])L.push([s,p=>[x0(c)+p[0]*co-p[1]*si,p[0]*si+p[1]*co]]);x+=adv[c]}
+    function x0(c){let q=0;for(const d of chars){if(d===c)return q;q+=adv[d]}return q}
+    for(const s of HW._)L.push([s,p=>[p[0]*w0/416,p[1]]]);
+    let tot=0;const Q=L.map(([s,f])=>{const[d,w]=s.split('|'),p=flat(d)[0];tot+=p.length*2+26;return[p.map(f),+w]});
+    g.translate(12,up);g.rotate(-tilt);g.scale(k,k);g.transform(1,0,-.068,1,8,0);let a=0;for(const[p,w]of Q){const b=a+p.length*2/tot;A.stroke(g,p,w,a,b,r);a=b+26/tot}});t.up=up;return t};
+A.circ=[A.circleTex(1),A.circleTex(1.8)];
+A.note1=A.noteTex('差一號');A.note2=A.noteTex('又差一號');
+/* 其他手寫（媽媽的字、咳、尬電）：外框字，由左到右寫出來 */
+A.hand=(s,size,f,bold,col)=>{const w=A.width(s,size,f)+30;return D.tex(w,size*1.35,g=>{A.txt(g,s,14,size*1.02,size,{f,bold});g.globalCompositeOperation='source-in';const l=g.createLinearGradient(0,0,w,0);l.addColorStop(0,'#000');l.addColorStop(1,'#fa0000');g.fillStyle=l;g.fillRect(0,0,w,size*1.35)})};
+
+/* 醬油：滴在 8 的左邊，8 就變成 B */
+A.soy=D.tex(420,480,g=>{const r=D.rng(41),blob=(x,y,R,n)=>{g.beginPath();for(let i=0;i<90;i++){const t=i*T/90,d=R*(1+.10*Math.sin(t*5)+.07*Math.sin(t*3+1)+r()*.07*n);g.lineTo(x+Math.cos(t)*d*.80,y+Math.sin(t)*d)}g.closePath()};
+  g.fillStyle='rgba(66,38,16,.80)';g.strokeStyle='rgba(38,20,8,.85)';g.lineWidth=7;blob(200,226,142,1);g.fill();g.stroke();
+  g.fillStyle='rgba(48,27,11,.86)';for(let i=0;i<30;i++){const t=r()*T,d=156+r()*66;g.beginPath();g.arc(200+Math.cos(t)*d*.84,226+Math.sin(t)*d,Math.pow(r(),3)*17+2.4,0,T);g.fill()}
+  g.strokeStyle='rgba(242,238,227,.75)';g.lineCap='round';g.lineWidth=8;g.beginPath();g.arc(196,222,100,3.5,4.35);g.stroke();g.beginPath();g.arc(196,222,100,4.55,4.68);g.stroke()});
+
+/* ───────── 印章：橡皮章，邊緣缺角、中間吃墨不勻 ───────── */
+function worn(g,w,h,seed,n){const r=D.rng(seed);g.globalCompositeOperation='destination-out';
+  for(let i=0;i<(n||900);i++){const x=r()*w,y=r()*h;g.globalAlpha=.15+r()*.75;g.beginPath();g.arc(x,y,Math.pow(r(),4)*4.6+.4,0,T);g.fill()}
+  for(let i=0;i<5;i++){const x=r()*w,y=r()*h,R=60+r()*110,l=g.createRadialGradient(x,y,0,x,y,R);l.addColorStop(0,'rgba(0,0,0,.20)');l.addColorStop(1,'rgba(0,0,0,0)');g.globalAlpha=1;g.fillStyle=l;g.fillRect(0,0,w,h)}
+  g.globalCompositeOperation='source-over';g.globalAlpha=1}
+A.stamp=(s,seed)=>{const n=s.length,z=170,tr=10,W=n*(z+tr)-tr+110,H=z+104;return D.tex(W+20,H+20,g=>{g.translate(10,10);const col=S.red;
+  g.strokeStyle=col;g.lineWidth=13;g.beginPath();rr(g,7,7,W-14,H-14,26);g.stroke();g.lineWidth=3.4;g.beginPath();rr(g,24,24,W-48,H-48,13);g.stroke();
+  A.txt(g,s,55,52+z*.88,z,{f:'B',tr,c:col});g.setTransform(g.getTransform().a,0,0,g.getTransform().d,0,0);worn(g,W+20,H+20,seed)})};
+const rr=(g,x,y,w,h,r)=>{g.moveTo(x+r,y);g.arcTo(x+w,y,x+w,y+h,r);g.arcTo(x+w,y+h,x,y+h,r);g.arcTo(x,y+h,x,y,r);g.arcTo(x,y,x+w,y,r);g.closePath()};
+A.rr=rr;
+A.stWin=D.tex(480,480,g=>{const c=S.red;g.strokeStyle=c;g.lineWidth=14;g.beginPath();g.arc(240,240,218,0,T);g.stroke();g.lineWidth=3.6;g.beginPath();g.arc(240,240,198,0,T);g.stroke();
+  A.txt(g,'中獎',240,262,150,{f:'B',a:'c',tr:8,c});A.txt(g,'200',240,352,84,{f:'B',a:'c',c});g.fillStyle=c;for(const s of[-1,1])g.fillRect(240+s*128-24,318,48,6);
+  for(let i=0;i<3;i++){const a=-Math.PI/2+(i-1)*.36;star(g,240+Math.cos(a)*158,240+Math.sin(a)*158,15)}worn(g,480,480,9)});
+function star(g,x,y,r){g.beginPath();for(let i=0;i<10;i++){const a=-Math.PI/2+i*Math.PI/5,q=i&1?r*.42:r;g.lineTo(x+Math.cos(a)*q,y+Math.sin(a)*q)}g.closePath();g.fill()}
+
+/* ───────── 線稿：粗黑外框 ───────── */
+/* 少少幾條排線：平行、微彎、粗細不一 */
+A.lines=(g,clip,x,y,n,sp,len,o)=>{o=o||{};const r=D.rng(o.seed||5);g.save();g.clip(typeof clip==='string'?new Path2D(clip):clip);g.lineCap='round';g.strokeStyle=o.c||S.ink;for(let i=0;i<n;i++){g.lineWidth=(1.3+r()*1.9)*(o.w||1);g.beginPath();const j=(r()-.3)*(o.j===undefined?0:o.j),X=x+(o.dx||0)*i+j,Y=y+i*sp;g.moveTo(X,Y);g.quadraticCurveTo(X+len*.39,Y+(o.b===undefined?-33:o.b),X+len,Y+(o.e||0));g.stroke()}g.restore()};
+/* 拇指：粗黑外框，陰影側幾條排線。手臂往右下延長，才能滑得遠 */
+const FING='M1420 2960 C1270 2560 1062 2170 1017 1980 C1002 1904 960 1859 917 1825 Q887 1802 879 1772 C866 1730 802 1684 790 1634 C776 1582 795 1536 837 1517 C882 1496 930 1514 968 1555 C1000 1590 1010 1633 1054 1661 Q1103 1688 1114 1726 C1180 1812 1290 1926 1420 2066 C1600 2260 1850 2500 2120 2740 L2120 2960Z';
+const TX=740,TY=1470,TW=1160,TH=1300;A.TIP=[818-TX,1568-TY];
+A.thumb=D.tex(TW,TH,g=>{const r=D.rng(158),K=S.ink,W=S.paper;g.translate(-TX,-TY);g.lineCap='round';g.lineJoin='round';const f=new Path2D(FING);
+  const l=g.createLinearGradient(856,1738,1027,1617);['#c8c5bc',W,'#faf7ef',W].forEach((c,i)=>l.addColorStop(i/3,c));g.fillStyle=l;g.fill(f);g.strokeStyle=K;g.lineWidth=S.line;g.stroke(f);g.clip(f);
+  const ink=(d,w)=>{g.strokeStyle=K;g.lineWidth=w||3;g.stroke(new Path2D(d))},pf=(d,c)=>{g.fillStyle=c;g.fill(new Path2D(d))};
+  g.save();g.clip(new Path2D('M800 1547 C778 1636 887 1687 915 1752 C929 1782 997 1801 1040 1887 L1120 1980 C1176 2110 1318 2500 1440 2960 H900 L708 2300 V1510Z'));
+  for(let i=0,y=1532;y<2960;i++,y+=y<1960?5:Math.min(13,5+(y-1960)*.02))ink('M'+(748+Math.max(0,y-1960)*.56-r()*(y>1960?40:0))+' '+y+'q126 -33 326 27',1.3+r()*1.9);g.restore();
+  ink('M801 1637Q805 1653 833 1676 M815 1640Q817 1648 825 1654 M887 1730Q898 1740 902 1753',2);
+  const N='M814 1586 C813 1564 857 1523 894 1531 Q921 1536 955 1585 Q981 1620 969 1641 C956 1666 921 1686 897 1682 Q875 1679 852 1649 Q819 1607 814 1586Z';pf(N,W);ink(N,5);
+  pf('M816 1589 C829 1557 871 1536 901 1535 L914 1545 Q863 1547 823 1603Z','#fffdf6');ink('M824 1603 Q858 1551 914 1545 M880 1680 Q914 1706 962 1660 M975 1643Q986 1625 970 1598',2.7);
+  pf('M901 1679 Q913 1653 969 1633 Q954 1671 901 1679','rgba(26,26,26,.08)');ink('M849 1592l18 24 M858 1588l11 14 M924 1569l15 21',1.25);
+  ink('M926 1757 C955 1755 974 1725 994 1710 Q1014 1692 1041 1686 M955 1760 Q984 1743 998 1724 M1013 1712Q1037 1698 1055 1698',3.7);
+  ink('M939 1744Q957 1737 969 1722 M963 1770Q978 1764 990 1750 M1008 1701Q1027 1680 1045 1678 M1021 1718L1037 1711 M938 1768l9 -3 M984 1790Q1003 1771 1007 1758',2);
+  for(let i=0;i<16;i++)ink('M'+(975+i*5)+' '+(1835+i*5)+'l19 15',1.6)},{q:1.1});
+const thSh=(b,q)=>D.tex(TW,TH,g=>{const k=g.getTransform().a;g.shadowColor='#1a1a1a';g.shadowBlur=b*k;g.shadowOffsetX=6000*k;g.translate(-TX-6000,-TY);g.fill(new Path2D(FING))},{q});
+A.thumbSh=thSh(40,.4);A.thumbSh2=thSh(13,.5);
+/* tip 位置、離紙高度 */
+A.drawThumb=(x,y,lift,a,r)=>{if(a<=.01)return;const w=TW,h=TH,ax=A.TIP[0]/w,ay=A.TIP[1]/h,l=lift||0;r=r||0;
+  D.spr(A.thumbSh,x-26-l*1.0,y+20+l*.9,w,h,{ax,ay,r,c:[1,1,1,.53*a]});D.spr(A.thumbSh2,x-9-l*.6,y+8+l*.5,w,h,{ax,ay,r,c:[1,1,1,.78*a*(1-l/110)]});D.spr(A.thumb,x,y-l*.3,w,h,{ax,ay,r,c:[1,1,1,a]})};
+/* 拇指壓住紙時推出來的皺摺 */
+A.crease=D.tex(560,560,g=>{const fold=(x,y,a,len,w)=>{g.save();g.translate(x,y);g.rotate(a);const l=g.createLinearGradient(0,-w*.26,0,w*.26);['rgba(26,26,26,0)','rgba(26,26,26,.137)','rgba(26,26,26,.33)','rgba(255,255,255,.733)','rgba(255,255,255,0)'].forEach((c,i)=>l.addColorStop(i/4,c));g.fillStyle=l;g.fill(new Path2D(`M0 0Q${len*.4} ${-w*.6} ${len} 0Q${len*.5} ${w*.6} 0 0`));g.restore()};
+  fold(300,250,2.58,330,89);fold(304,247,2.24,229,47);fold(307,245,-1.08,209,49);fold(300,250,2.87,144,32)});
+})();
+</script>
+<script>
+/* 差一號（好玩版）｜聲音：全部即時合成。紙、筆、章沿用原版，加了往上爬的音階、快掉下去的滴答。第一次碰到才開始 */
+'use strict';
+(function(){
+const D=window.D1;let c=null,out,nz,ok=false;const N=D.snd={on:true};
+N.unlock=()=>{
+  try{
+    const ua=navigator.userActivation;if(!c&&ua&&!ua.hasBeenActive)return;      // 手指放開才算數，太早建立瀏覽器會抱怨
+    if(!c){const AC=window.AudioContext||window.webkitAudioContext;if(!AC)return;c=new AC();
+      const lim=c.createDynamicsCompressor();lim.threshold.value=-15;lim.knee.value=10;lim.ratio.value=9;lim.attack.value=.002;lim.release.value=.14;
+      const hi=c.createBiquadFilter();hi.type='highshelf';hi.frequency.value=6500;hi.gain.value=-5;   // 高頻收一點，耳機不刺
+      out=c.createGain();out.gain.value=.62;const end=c.createGain();end.gain.value=.8;out.connect(hi);hi.connect(lim);lim.connect(end);end.connect(c.destination);
+      nz=c.createBuffer(1,c.sampleRate*2,c.sampleRate);const d=nz.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1}
+    if(held)return;if(c.state!=='running'){c.resume();if(!ok)tU=performance.now()}ok=true;
+  }catch(e){}};
+let held=false,tU=0;N.state=()=>c?c.state:'還沒開';N.pause=b=>{held=b;if(c)try{b?c.suspend():ok&&c.resume()}catch(e){}};
+const live=()=>ok&&c&&!held&&N.on&&(c.state==='running'||performance.now()-tU<350);      // 剛解鎖那一下也要出聲
+const now=a=>c.currentTime+.004+(a||0);
+/* 一小團雜訊 */
+function nb(t,dur,f0,f1,q,g,type,atk){const s=c.createBufferSource();s.buffer=nz;s.loop=true;const f=c.createBiquadFilter();f.type=type||'bandpass';f.Q.value=q;f.frequency.setValueAtTime(f0,t);if(f1!==f0)f.frequency.exponentialRampToValueAtTime(f1,t+dur);
+  const a=c.createGain();a.gain.setValueAtTime(.0001,t);a.gain.linearRampToValueAtTime(g,t+(atk||.002));a.gain.exponentialRampToValueAtTime(.0004,t+dur);s.connect(f);f.connect(a);a.connect(out);s.start(t,Math.random()*1.8);s.stop(t+dur+.02);return a}
+function tone(t,dur,f0,f1,g,type,atk,lp){const o=c.createOscillator();o.type=type||'sine';o.frequency.setValueAtTime(f0,t);if(f1!==f0)o.frequency.exponentialRampToValueAtTime(f1,t+dur);
+  const a=c.createGain();a.gain.setValueAtTime(.0001,t);a.gain.linearRampToValueAtTime(g,t+(atk||.003));a.gain.exponentialRampToValueAtTime(.0004,t+dur);
+  if(lp){const f=c.createBiquadFilter();f.type='lowpass';f.frequency.value=lp;o.connect(f);f.connect(a)}else o.connect(a);a.connect(out);o.start(t);o.stop(t+dur+.02)}
+const S=(fn)=>(...a)=>{if(live())try{fn(...a)}catch(e){console.error('聲音',e.message)}};
+N.rustle=S(g=>{const t=now();nb(t,.07+Math.random()*.06,1500+Math.random()*2400,2600+Math.random()*2600,.9,g)});
+N.whoosh=S((p)=>{const t=now();nb(t,.17,1000*p,4200*p,.8,.52,'bandpass',.012);nb(t+.10,.07,2400,1400,1,.22)});
+N.don=S(p=>{const t=now();tone(t,.13,250*p,120*p,.42);tone(t,.05,640*p,420*p,.11,'triangle');nb(t,.03,1600,900,1,.12)});
+/* 差一號的短鼻音 */
+N.hn=S(p=>{const t=now(.06),o=c.createOscillator(),a=c.createGain(),f=c.createBiquadFilter(),h=c.createBiquadFilter();o.type='sawtooth';o.frequency.setValueAtTime(196*p,t);o.frequency.linearRampToValueAtTime(150*p,t+.17);f.type='bandpass';f.frequency.value=260;f.Q.value=2.2;h.type='peaking';h.frequency.value=1050;h.gain.value=9;h.Q.value=3;
+  a.gain.setValueAtTime(.0001,t);a.gain.linearRampToValueAtTime(.34,t+.03);a.gain.exponentialRampToValueAtTime(.0005,t+.2);o.connect(f);f.connect(h);h.connect(a);a.connect(out);o.start(t);o.stop(t+.22)});
+N.ding=S((g)=>{const t=now();g=g||1;[[1318.5,1.5,.24],[2637,1.0,.09],[3951,.5,.035],[1975.5,1.2,.10]].forEach(([f,d,a])=>tone(t,d,f,f,a*g,'sine',.002))});
+N.stamp=S(()=>{const t=now();tone(t,.2,128,44,.8);nb(t,.05,900,300,.7,.5,'lowpass');nb(t+.10,.09,1700,2600,1.2,.07)});
+N.pen=S((g)=>{const t=now();nb(t,.11,2400,3300,2.4,.13*(g||1),'bandpass',.02)});
+/* 印表機印一行 */
+N.line=S((g,n)=>{const t=now();g=g||1;n=n||9;for(let i=0;i<n;i++){const u=t+i*.017;nb(u,.012,3000+((i*7)%5)*240,3000,3.2,.20*g);if(i%3===0)tone(u,.012,170,150,.07*g,'square',.001,900)}tone(t+n*.017,.05,95,62,.24*g)});
+/* 甩對：每張升半音，八張一輪 */
+N.note=S((k,hit)=>{const t=now(),f=523.25*Math.pow(2,(k%8)/12);tone(t,.24,f,f,.62,'triangle',.002,5200);tone(t,.14,f*2,f*2,.16,'sine',.002);tone(t,.03,f*4,f*4,.08,'sine',.001);if(hit){tone(t+.05,.5,f*1.5,f*1.5,.26,'sine',.003);tone(t+.10,.7,f*2,f*2,.22,'sine',.003)}});
+/* 紙快滑出去：越來越高的滴答 */
+N.tick=S(k=>{const t=now();tone(t,.035,720+k*260,560+k*220,.20+.06*k,'square',.001,2600);nb(t,.02,2600,2200,2,.10+.03*k)});
+/* 輸：往下掉的兩聲 */
+N.bad=S(()=>{const t=now();tone(t,.26,196,92,.42,'sawtooth',.004,760);tone(t+.13,.42,147,58,.40,'sawtooth',.004,560);nb(t,.18,900,260,.7,.30,'lowpass')});
+N.nope=S(()=>{const t=now();tone(t,.10,220,180,.22,'square',.003,700);tone(t+.11,.14,185,150,.22,'square',.003,600)});
+/* 毛毛蟲：拱一下、伸一下 */
+N.worm=S(i=>{const t=now();nb(t,.14,700+i*90,1900+i*160,1.4,.30,'bandpass',.04);tone(t,.13,230+i*34,350+i*50,.10,'triangle',.03);nb(t+.15,.12,2300,1100,1.2,.22,'bandpass',.02)});
+/* 換期別：兩聲叮 */
+N.swap=S(()=>{const t=now();for(const[a,f]of[[0,988],[.15,1319]]){tone(t+a,.22,f,f,.22,'triangle',.002);tone(t+a,.12,f*2,f*2,.06)}});
+/* 破紀錄 */
+N.record=S(()=>{const t=now();[523,659,784,1047,1319].forEach((f,i)=>{tone(t+i*.07,.34,f,f,.18,'triangle',.003);tone(t+i*.07,.2,f*2,f*2,.05)})});
+N.up=S(()=>{const t=now();nb(t,.11,1200,3000,1,.55,'bandpass',.01)});
+})();
+</script>
+<script>
+/* 差一號（好玩版）｜規則：只有數字，不碰畫面。網頁和 工具/模擬.mjs 用同一份 */
+'use strict';
+(function(){
+const root=typeof window!=='undefined'?window:globalThis,D=root.D1=root.D1||{};
+const R=D.RULE={
+  T0:1.8,T1:.62,dT:.027,        // 每張限時＝max(T1, T0−dT×第幾張)
+  T2:.44,dT2:.0006,             // 到底之後還會慢慢變短，不然高手永遠玩不完
+  win:.2,                       // 中獎機率
+  near:[.1,.02,.8],             // 只差一號的比例＝min(最大, 起始＋每張×第幾張)
+  soy:15,soyP:.09,              // 第幾張開始有醬油、多常
+  swap:30,every:10,swapT:.7,    // 第幾張開始換期別、每幾張換、換的那張多給幾秒
+  lead:.25                      // 重來之後，第一張先停多久
+};
+const rng=s=>()=>{s|=0;s=s+0x6D2B79F5|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296};
+const LOOK={0:'869',1:'74',2:'75',3:'85',4:'19',5:'362',6:'805',7:'12',8:'3069',9:'804'};   // 長得像的
+const put=(s,i,c)=>s.slice(0,i)+c+s.slice(i+1);
+/* 差在哪一位（兩位都不一樣就是 3＝後兩位對調） */
+const diff=(a,b)=>{const d=[0,1,2].filter(i=>a[i]!==b[i]);return d.length===1?d[0]:d.length===2&&d[0]===1&&a[1]===b[2]&&a[2]===b[1]?3:-1};
+D.newGame=(seed,o)=>{o=o||{};const r=rng(seed|0),g={seed,n:0,i:0,t:0,ct:0,near:0,hits:0,row:0,over:null,ev:[],wait:!!o.wait,rest:o.wait?0:R.lead,dry:0,wet:0};
+  const pick=a=>a[r()*a.length|0],tg=['482'];
+  /* 換期別：每次也只差一號（482 的下一期就是 483），中間的 8 不動，醬油才滴得出 B */
+  const target=k=>{while(tg.length<=k){const a=tg[tg.length-1];let b;do{const p=tg.length===1?2:pick([0,2]),d=tg.length===1?1:pick([1,-1]);b=put(a,p,String((+a[p]+d+10)%10))}while(tg.slice(-3).includes(b)||b[0]==='8'||b[2]==='8'||b[0]==='0');tg.push(b)}return tg[k]};
+  const per=i=>i<R.swap?0:1+Math.floor((i-R.swap)/R.every);
+  const card=i=>{const no=target(per(i)),fresh=i>=R.swap&&(i-R.swap)%R.every===0;
+    const c={i,tgt:no,fresh,T:Math.max(R.T2,Math.min(R.T1,R.T1-R.dT2*(i-60)),R.T0-R.dT*i)+(fresh?R.swapT:0)};
+    const set=(s,kind)=>{c.no=s;c.kind=kind;c.hit=s===no;c.k=c.hit?-1:kind==='soy'?1:diff(s,no);return c};
+    if(i<3)return set(['137','905','482'][i],i<2?'far':'hit');
+    let hit=r()<R.win;if(g.dry>=8)hit=true;if(g.wet>=2)hit=false;g.dry=hit?0:g.dry+1;g.wet=hit?g.wet+1:0;if(hit)return set(no,'hit');
+    if(per(i)&&r()<.12)return set(target(per(i)-1),'near');                       // 上期的號碼，現在也是差一號
+    if(i>=R.soy&&r()<R.soyP)return set(put(no,1,'B'),'soy');
+    if(r()<Math.min(R.near[2],R.near[0]+R.near[1]*i)){const q=r();let s;
+      if(q<.20&&no[1]!==no[2])s=no[0]+no[2]+no[1];
+      else{const p=pick([0,1,2,2]),d=+no[p];s=put(no,p,q<.62?String((d+(r()<.5?1:9))%10):q<.86?pick(LOOK[d]):String((d+1+(r()*9|0))%10))}
+      return set(s,'near')}
+    let s='';for(let p=0;p<3;p++){let d;do{d=String(r()*10|0)}while(d===no[p]);s+=d}
+    return set(s,'far')};
+  g.card=card(0);g.next=card(1);
+  g.goal=()=>g.card.hit?1:-1;
+  const over=(k)=>{g.over={k,card:g.card,late:k==='momlate'||k==='slow'};g.ev.push({k:'over',why:k,card:g.card})};
+  /* 甩：-1 左、1 右。教學那張甩錯會彈回來，不算輸 */
+  g.swipe=dir=>{if(g.over)return null;const c=g.card,ok=(dir>0)===c.hit;
+    if(!ok){if(g.wait){g.ev.push({k:'nope',card:c});return'nope'}over(dir>0?'think':'mom');return'over'}
+    g.n++;g.wait=false;g.rest=0;if(c.hit)g.hits++;if(c.k>=0){g.near++;g.row++}else if(!c.hit)g.row=0;
+    g.i++;g.card=g.next;g.next=card(g.i+1);g.ct=0;g.ev.push({k:'ok',card:c,row:c.k>=0?g.row:0,fresh:g.card.fresh});return'ok'};
+  g.step=dt=>{if(g.over||g.wait)return;g.t+=dt;if(g.rest>0){g.rest-=dt;return}g.ct+=dt;if(g.ct>=g.card.T)over(g.card.hit?'momlate':'slow')};
+  return g};
+/* 稱號：張數高的先，再看差一號，最後看怎麼輸的 */
+D.titleOf=g=>g.n>=80?'財神本人':g.n>=40?'人肉對獎機':g.near>=12?'差一號專業戶':g.over&&(g.over.k==='think'||g.over.k==='slow')?'想太多':'媽媽對比較快';
+})();
+</script>
+<script>
+/* 差一號（好玩版）｜這一版的版面和零件：抬頭、發票卡、章、最後那張長發票。
+   卡片的做法從原版影片的 film_art.js 搬來：一張紙、三個大數字、左下角的碼 */
+'use strict';
+(function(){
+const D=window.D1,A=D.A,V=D.V,S=D.STYLE,E=D.e,F=D.F={},{clamp,lerp}=D;
+/* ───────── 版面：抬頭的紅字和發票的黑字用同一組左緣，上下對齊 ───────── */
+F.CW=1000;F.DY=50;F.S=.95;F.dx=j=>33+j*317;F.DW=300;const DOT=6.5;
+const G=F.G={};
+F.layout=()=>{const top=V.top*.9,room=V.H-top-V.bot*.6,k=clamp((room-1920)/417,-.35,1.25);
+  G.lab=top+36;G.dash=top+184;G.hy=top+212+10*k;G.hh=Math.round(476+140*k);G.hb=G.hy+G.hh+46;                 // 抬頭：字、虛線、紅字、下緣
+  G.ct=G.hb+10;F.DH=Math.round((636+150*k)/F.S);F.CH=Math.round((V.H-G.ct-44-V.bot*.6)/F.S);                  // 發票：上緣、數字高、紙高
+  G.cx=540;G.cy=G.ct+F.CH*F.S/2;G.fall=V.H-(G.ct+F.DY*F.S)-40;                                                // 往下滑多遠就掉出去
+  G.free=F.DY+F.DH+46;G.wide=V.X0<-200;G.k=k};                                                                // 數字下面空白的地方從哪開始（發票座標）
+F.hx=j=>540+(F.dx(j)-F.CW/2)*F.S;                    // 第 j 位數在畫面上的左緣
+/* ───────── 貼圖 ───────── */
+const big=(s,size,o)=>{o=o||{};const f=o.f||'K',w=A.width(s,size,f,o.tr);return D.tex(w+24,size*1.26,g=>A.big(g,s,12,size*.99,size,Object.assign({f,seed:s.length*7+3},o)),{q:o.q||1.1})};F.big=big;
+F.build=()=>{F.layout();const all=[F.head,...(F.blank||[]),...Object.values(F.dig||{}),...Object.values(F.red||{})];all.forEach(t=>D.free(t));
+  F.head=D.tex(1140,G.hb+40,g=>{const r=D.rng(6);A.paper(g,1140,G.hb+40,{seed:31,top:'flat'});A.big(g,'本期',F.hx(0)+30-6,40+G.lab+116,130,{c:S.red,dot:5});A.dash(g,F.hx(0)+30,40+G.dash,F.hx(2)+F.DW*F.S-F.hx(0))},{q:1.1});
+  const curl=(g,W,H)=>{for(let x=0;x<W;x+=2){const li=53*Math.exp(-x/178)+17*Math.cos(x*.008)+31*Math.exp(-Math.pow((W-x)/110,2)),yy=H-li*.55-146,q=g.createLinearGradient(0,yy,0,H);['rgba(26,26,26,0)','rgba(26,26,26,.035)','rgba(26,26,26,.118)','rgba(255,255,255,.416)','rgba(255,255,255,.58)','rgba(26,26,26,.153)'].forEach((c,i)=>q.addColorStop(i/5,c));g.fillStyle=q;g.fillRect(x,yy,2.2,H-yy)}};
+  F.blank=[0,1].map(n=>D.tex(F.CW,F.CH,g=>{const r=D.rng(77+n*40);A.paper(g,F.CW,F.CH,{seed:3+n*4,keep:1});const y=G.free-8;A.bars(g,33,y,128,40,r);A.code(g,33,y+54,7.4,r);A.code(g,33,y+187,6.4,r);curl(g,F.CW,F.CH);g.restore()},{q:1.05}));
+  F.dig={};for(const c of'0123456789B')F.dig[c]=D.tex(F.DW+20,F.DH+20,g=>A.ink(g,10,10,F.DW,F.DH,S.ink,DOT,b=>A.digit(b,c,0,0,F.DW,F.DH),{seed:c.charCodeAt(0)}),{q:1.05});
+  F.red={};const rw=F.DW*F.S;for(const c of'0123456789')F.red[c]=D.tex(rw+20,G.hh+20,g=>A.ink(g,10,10,rw,G.hh,S.red,DOT,b=>A.digit(b,c,0,0,rw,G.hh),{seed:c.charCodeAt(0)+5}),{q:1.05})};
+/* 抬頭右邊的張數：同一套切角數字，小一號 */
+F.num={};for(const c of'0123456789')F.num[c]=D.tex(78,142,g=>A.ink(g,8,8,62,126,S.ink,4.4,b=>A.digit(b,c,0,0,62,126),{seed:c.charCodeAt(0)}),{q:1.3});
+F.tiny={};for(const c of'0123456789')F.tiny[c]=D.tex(40,70,g=>A.txt(g,c,2,58,60,{f:'b'}),{q:1.4});
+F.zhang=big('張',92,{dot:3.4,q:1.3});const line=(s,z,o)=>D.tex(A.width(s,z,'B')+16,z*1.35,g=>A.txt(g,s,8,z*1.03,z,Object.assign({f:'B'},o)),{q:1.4});
+F.best=line('最佳',54);F.newrec=line('新紀錄',72,{c:S.red});
+F.bars=D.tex(300,60,g=>A.bars(g,0,0,300,60,D.rng(8)),{q:1.2});
+F.ring=D.tex(420,230,g=>{const P=[];for(let i=0;i<=260;i++){const q=i/260,t=q*7.0-2.2;P.push([210+(178+q*14)*Math.cos(t)+5*Math.sin(t*3),115+(88-q*8)*Math.sin(t)+4*Math.cos(t*4)])}A.stroke(g,P,1,0,1,D.rng(5),t=>9+4*Math.sin(t*7))});
+/* 第一次玩：那句話直接印在第一張發票上，跟著紙走 */
+const arrow=(g,x,y,z,dir)=>A.ink(g,x,y-z*.80,z,z*.80,dir>0?S.red:S.ink,4.25,b=>{b.save();if(dir<0){b.translate(z,0);b.scale(-1,1)}b.beginPath();const h=z*.80;b.moveTo(0,h*.36);b.lineTo(z*.50,h*.36);b.lineTo(z*.50,h*.04);b.lineTo(z*.98,h*.50);b.lineTo(z*.50,h*.96);b.lineTo(z*.50,h*.64);b.lineTo(0,h*.64);b.closePath();b.fill();b.restore()},{seed:4});
+F.teach=D.tex(800,400,g=>{const z=160;A.big(g,'中了往右',4,154,z,{c:S.red});arrow(g,650,154-8,140,1);A.big(g,'沒中往左',796-640,344,z,{});arrow(g,8,344-8,140,-1)},{q:1.1});
+/* ───────── 章：橡皮章，外面留一圈紙白，蓋在黑字上才看得清楚 ───────── */
+const stampRaw=(L,seed,z)=>{const tr=z*.06,W=Math.max(...L.map(s=>s.length))*(z+tr)-tr+z*.64,H=L.length*z*1.10+z*.56;return D.tex(W+20,H+20,g=>{g.translate(10,10);const c=S.red;
+  g.strokeStyle=c;g.lineWidth=z*.078;g.beginPath();A.rr(g,z*.04,z*.04,W-z*.08,H-z*.08,z*.15);g.stroke();g.lineWidth=z*.02;g.beginPath();A.rr(g,z*.142,z*.142,W-z*.284,H-z*.284,z*.076);g.stroke();
+  L.forEach((s,i)=>A.txt(g,s,W/2-tr/2,z*.28+z*(.90+i*1.10),z,{f:'B',tr,c,a:'c'}));
+  const r=D.rng(seed),w=W+20,h=H+20;g.setTransform(g.getTransform().a,0,0,g.getTransform().d,0,0);g.globalCompositeOperation='destination-out';for(let i=0;i<900;i++){g.globalAlpha=.15+r()*.75;g.beginPath();g.arc(r()*w,r()*h,Math.pow(r(),4)*z*.027+.4,0,7);g.fill()}
+  for(let i=0;i<5;i++){const x=r()*w,y=r()*h,R=60+r()*110,l=g.createRadialGradient(x,y,0,x,y,R);l.addColorStop(0,'rgba(0,0,0,.20)');l.addColorStop(1,'rgba(0,0,0,0)');g.globalAlpha=1;g.fillStyle=l;g.fillRect(0,0,w,h)}g.globalCompositeOperation='source-over'})};
+const halo=(t,e)=>D.tex(t.w+40,t.h+40,g=>{const c=D.mk(t.w*1.5,t.h*1.5),b=c.getContext('2d');b.scale(1.5,1.5);t.draw(b,t);const w=D.mk(c.width,c.height),q=w.getContext('2d');q.drawImage(c,0,0);q.globalCompositeOperation='source-in';q.fillStyle='#f5f1e7';q.fillRect(0,0,w.width,w.height);for(let i=0;i<20;i++){const a=i*Math.PI/10;g.drawImage(w,20+e*Math.cos(a),20+e*Math.sin(a),t.w,t.h)}g.drawImage(c,20,20,t.w,t.h);c.width=w.width=0},{q:1.3,max:1.6});
+F.stHit=halo(stampRaw(['中'],7,330),9);F.stThink=halo(stampRaw(['想太多'],11,250),9);F.stWin=halo(A.stWin,8);
+const TWO={'媽媽對比較快':['媽媽對','比較快'],'差一號專業戶':['差一號','專業戶'],'人肉對獎機':['人肉','對獎機'],'財神本人':['財神','本人']};
+const stTitle={};F.title=s=>stTitle[s]||(stTitle[s]=stampRaw(TWO[s]||[s],s.length*3,220));
+/* ───────── 一張活的發票。p：x,y,s,r,tx,ty,z,curl,bend,bendy,fl,ph,worm 拱多高（0..1） ───────── */
+F.pose=p=>{const co=Math.cos(p.r||0),si=Math.sin(p.r||0),cx=Math.cos(p.tx||0),sx=Math.sin(p.tx||0),cy=Math.cos(p.ty||0),sy=Math.sin(p.ty||0),W=F.CW,H=F.CH,s=p.s||1,cu=p.curl===undefined?1:p.curl,wm=p.worm||0;
+  return(u,v,O)=>{let X=(u-.5)*W,Y=(v-.5)*H,z=0;const e=Y-(H/2-190);
+    if(cu&&e>0){const q=e/190,xl=X+W/2,li=(40+50*Math.exp(-xl/170)+34*Math.exp(-Math.pow((W-xl)/130,2)))*cu;z+=li*q*q*1.7;Y-=li*q*q*.42}
+    if(wm){const m=Math.sin(Math.PI*clamp(v));z+=wm*560*m*m;Y*=1-.36*wm}
+    if(p.bend)z+=p.bend*Math.pow(X/W,2);if(p.bendy)z+=p.bendy*Math.pow(Y/H,2);if(p.fl)z+=p.fl*Math.sin(Y*.007+X*.004+(p.ph||0));
+    X*=s;Y*=s;z*=s;const X1=X*cy+z*sy,Z1=-X*sy+z*cy,Y1=Y*cx-Z1*sx,Z2=Y*sx+Z1*cx;
+    O[0]=p.x+X1*co-Y1*si;O[1]=p.y+X1*si+Y1*co;O[2]=Z2+(p.z||0)}};
+F.mom=[A.hand('媽媽幫你',190,'H',58),A.hand('對過了',190,'H',58)];const momK=()=>Math.min(1.16,(F.CH-G.free-92)/(F.mom[0].h*1.60));
+const markOf=k=>k===3?{t:A.circ[1],x:F.dx(1)+308,w:A.circ[1].w*1.12}:{t:A.circ[0],x:F.dx(k)+150,w:A.circ[0].w*1.10};
+const noteOf=c=>c.row>=3?{t:A.note2,k:.90}:{t:A.note1,k:1.10};
+const soyAt=()=>[F.dx(1)-150,F.DY+F.DH*.5-238,440,500];
+/* c：卡的資料＋寫到哪（circ、note、mom 0..1；st 章） */
+F.card=(c,p,o)=>{o=o||{};const f=F.pose(p),W=F.CW,H=F.CH,w=W*p.s,h=H*p.s,n=o.n||[12,p.worm?34:20],sh=o.sh===undefined?1:o.sh,dim=o.dim||1,C=[dim,dim,dim*.99,1];
+  if(sh){D.sheetShadow(6,p.worm?18:10,w,h,f,{soft:96,dx:-26,dy:46,a:.40*sh});D.sheetShadow(6,p.worm?18:10,w,h,f,{soft:18,dx:-6,dy:10,a:.42*sh,kx:.16,ky:.26})}
+  D.sheet(F.blank[(c.i||0)&1],n[0],n[1],(u,v,O)=>{f(u,v,O);O[1]+=6;O[0]-=1},{m:2,c:[.70*dim,.69*dim,.675*dim,1]});D.sheet(F.blank[(c.i||0)&1],n[0],n[1],f,{c:C});
+  const sub=(t,x,y,tw,th,op,nn)=>D.sheet(t,nn?nn[0]:6,nn?nn[1]:10,(u,v,O)=>f((x+u*tw)/W,(y+v*th)/H,O),op);
+  const ny=p.worm?20:14;for(let j=0;j<3;j++)sub(F.dig[c.no[j]],F.dx(j)-10,F.DY-10,F.DW+20,F.DH+20,{m:3,c:D.INK},[3,ny]);
+  if(c.kind==='soy')sub(A.soy,...soyAt(),{m:2},[4,5]);
+  if(c.k>=0&&c.circ>0){const m=markOf(c.k),q=F.DH*1.24;sub(m.t,m.x-m.w/2,F.DY+F.DH/2-q/2-14,m.w,q,{m:3,p1:c.circ,c:D.RED},[8,18])}
+  if(c.k>=0&&c.note>0){const q=noteOf(c),t=q.t;sub(t,190,G.free+4-(t.up||0)*q.k+12,t.w*q.k,t.h*q.k,{m:3,p1:c.note,c:D.RED})}
+  if(c.mom>0)F.mom.forEach((t,i)=>{const k=momK(),y=G.free-22+i*t.h*k*.80;sub(t,176+i*10,y,t.w*k,t.h*k,{m:3,p1:clamp(c.mom*2-i),c:D.BLUE},[10,p.worm?6:3])});
+  if(c.teach)sub(F.teach,184,G.free-6,790,395,{m:2},[8,6]);
+  if(c.st){const q=c.st,t=q.t,k=q.k*q.z,tw=t.w*k,th=t.h*k,a=Math.cos(q.r),b=Math.sin(q.r);D.sheet(t,6,6,(u,v,O)=>{const X=(u-.5)*tw,Y=(v-.5)*th;f((q.x+X*a-Y*b)/W,(q.y+X*b+Y*a)/H,O)},{m:2,c:[1,1,1,q.a]})}
+  return f};
+/* 躺平在紙堆裡的：一張十來次貼圖，畫進底圖之後就不用再畫 */
+F.flat=c=>{const s=c.ps,W=F.CW,H=F.CH,co=Math.cos(c.pr),si=Math.sin(c.pr),w=W*s,h=H*s,d=c.pd||.94,p=(t,x,y,tw,th,o)=>{const X=(x+tw/2-W/2)*s,Y=(y+th/2-H/2)*s;D.spr(t,c.px+X*co-Y*si,c.py+X*si+Y*co,tw*s,th*s,Object.assign({r:c.pr},o))};
+  D.shadow(c.px-12,c.py+20,w*.98,h*.98,c.pr,46,.42);D.shadow(c.px-3,c.py+5,w,h,c.pr,9,.26);p(F.blank[c.i&1],0,0,W,H,{c:[d,d*.995,d*.98,1]});
+  for(let j=0;j<3;j++)p(F.dig[c.no[j]],F.dx(j)-10,F.DY-10,F.DW+20,F.DH+20,{m:3,c:D.INK});if(c.kind==='soy')p(A.soy,...soyAt());
+  if(c.k>=0){const m=markOf(c.k),q=F.DH*1.24,n=noteOf(c),t=n.t;p(m.t,m.x-m.w/2,F.DY+F.DH/2-q/2-14,m.w,q,{m:3,c:D.RED});p(t,190,G.free+16-(t.up||0)*n.k,t.w*n.k,t.h*n.k,{m:3,c:D.RED})}
+  if(c.st){const q=c.st,t=q.t,X=(q.x-W/2)*s,Y=(q.y-H/2)*s;D.spr(t,c.px+X*co-Y*si,c.py+X*si+Y*co,t.w*q.k*s,t.h*q.k*s,{r:c.pr+q.r})}};
+/* ───────── 最後那張長發票：上面是片名的三個大字，中間你對了幾張，底下蓋你的稱號 ───────── */
+const GLY={ // 原版片尾的字：跟大數字同一套切角。格寬、格高、外框
+ '差':[124,150,'M22 0H44L52 15H30ZM80 0H102L94 15H72ZM6 14H118V33H73V41H108V59H73V67H124V86H56L30 150H4L0 144L25 86H0V67H51V59H16V41H51V33H6ZM55 94H118V111H96V132H124V150H42V132H74V111H55Z'],
+ '一':[124,24,'M4 0H120L124 4V20L120 24H4L0 20V4Z'],
+ '號':[130,150,'M4 0H43L47 5V44H4ZM18 14V30H33V14ZM0 52H51V66H24V79H42L47 85V144L42 150H16L12 145V136H33V93H10V66H0ZM84 0H101V7H124V19H101V25H122L128 31V54H113V39H76V112L66 150H52L60 110V25H84ZM86 47H101V57H118V69H101V81H113V73H126V89L121 95H92L86 89V69H80V57H86ZM83 103H98V130L90 150H74L83 128ZM104 103H119V136H121V126H130V145L125 150H109L104 145Z']};
+const put=(g,ch,x,y,w,h)=>{const[W,H,d]=GLY[ch];A.ink(g,x,y,w,h,S.ink,6,b=>{b.save();b.scale(w/W,h/H);b.fill(new Path2D(d),'evenodd');b.restore()},{seed:ch.charCodeAt(0)%97})};
+/* 不會變的部分（紙牆、影子、紙、片名、虛線）先烤成一張底圖，輸的那一刻只補數字和章，手機才不會頓 */
+const M=56,IW=900-M*2,sheet=g=>{const r=D.rng(88);A.paper(g,900,1600,{seed:12,keep:1,top:'teeth'});put(g,'差',M,64,240,300);put(g,'一',M+274,192,240,46);put(g,'號',M+548,64,240,300);for(const y of[404,778,1186])A.dash(g,M,y,IW);A.big(g,'對了',M,890,96,{});A.big(g,'張',900-M,1140,96,{a:'r'});A.bars(g,M,1512,IW,40,r);g.restore()};
+const onPaper=g=>{g.translate(540,960);g.rotate(-.014);g.scale(1.075,1.075);g.translate(-450,-800)};let bg=null;
+F.posterBg=()=>{if(bg)return bg;const W=1080,H=1920,L=[],r=D.rng(158);bg=D.mk(W,H);const g=bg.getContext('2d');g.fillStyle=S.paper;g.fillRect(0,0,W,H);
+  const sl=A.slip.map(s=>{const c=D.mk(290,510);s.draw(c.getContext('2d'),s);return c});for(let y=-60;y<H+200;y+=230)for(let x=-40;x<W+120;x+=190)L.push([x+(r()-.5)*110,y+(r()-.5)*120,(r()-.5)*1.1,r()*10|0,r()]);
+  for(let i=L.length-1;i>0;i--){const j=r()*(i+1)|0;[L[i],L[j]]=[L[j],L[i]]}
+  for(const[x,y,a,k,t]of L){g.save();g.translate(x,y);g.rotate(a);g.fillStyle='rgba(26,26,26,.10)';for(const e of[4,9,15])g.fillRect(-145-e,-255+e*.8,290,510);g.drawImage(sl[k],-145,-255);g.fillStyle=`rgba(26,26,26,${.05+t*.14})`;g.fillRect(-144,-251,288,500);g.restore()}sl.forEach(c=>c.width=0);
+  const c=D.mk(990,1760),b=c.getContext('2d');b.scale(1.1,1.1);sheet(b);g.save();onPaper(g);
+  g.shadowColor='rgba(26,26,26,.66)';g.shadowBlur=42;g.shadowOffsetX=-19;g.shadowOffsetY=36;g.drawImage(c,0,0,900,1600);g.shadowBlur=14;g.shadowOffsetX=-5;g.shadowOffsetY=9;g.drawImage(c,0,0,900,1600);g.restore();c.width=0;
+  const m=D.mk(256,256),q=m.getContext('2d'),d=q.createImageData(256,256),n=D.rng(5);for(let i=0;i<d.data.length;i+=4){const v=n()<.5?0:255;d.data[i]=d.data[i+1]=d.data[i+2]=v;d.data[i+3]=n()*22}q.putImageData(d,0,0);g.fillStyle=g.createPattern(m,'repeat');g.fillRect(0,0,W,H);return bg};
+F.poster=R=>{const cv=D.mk(1080,1920),g=cv.getContext('2d');g.drawImage(F.posterBg(),0,0);g.save();onPaper(g);
+  R.lines.forEach((q,i)=>{const y=502+i*108,c=q[2]||S.ink;A.txt(g,q[0],M,y,84,{f:'M',bold:26,c});A.txt(g,q[1],900-M,y,87,{f:'M',bold:26,a:'r',c})});
+  const s=String(R.n),dw=s.length>2?132:176,gp=22,dh=330;let x=900-M-118-(dw*s.length+gp*(s.length-1));
+  for(const c of s){A.ink(g,x,818,dw,dh,S.ink,6,b=>A.digit(b,c,0,0,dw,dh),{seed:c.charCodeAt(0)});x+=dw+gp}
+  const t=F.title(R.title),k=Math.min(800/t.w,(R.title.length>3?390:300)/t.h),c=D.mk(t.w*1.2,t.h*1.2),b=c.getContext('2d');b.scale(1.2,1.2);t.draw(b,t);g.translate(456,1352);g.rotate(-.065);g.drawImage(c,-t.w*k/2,-t.h*k/2,t.w*k,t.h*k);g.restore();c.width=0;return cv};
+/* 底下的紙籤 */
+F.tab=(s,seed)=>D.tex(470,300,g=>{A.paper(g,470,300,{seed,keep:1,bot:'flat'});A.big(g,s,235,118,s.length>2?98:112,{a:'c'});A.dash(g,36,156,398);A.bars(g,36,182,398,44,D.rng(seed));g.restore()},{q:1.1});
+F.again=F.tab('再對一次',23);F.save=F.tab('存圖',27);F.saved=F.tab('存好了',29);
+/* 拇指：原版那根，壓在手指碰到的地方 */
+F.thumb=(x,y,lift,r)=>A.drawThumb(x,y,lift,1,r||0);
+})();
+</script>
+<script>
+/* 差一號（好玩版）｜玩的那一幕：一疊發票一直往下滑，左甩、右收；輸了那張自己爬回來 */
+'use strict';
+(function(){
+const D=window.D1,A=D.A,V=D.V,I=D.I,N=D.snd,E=D.e,F=D.F,G=F.G,{clamp,lerp,smooth,damp}=D,L=D.play={};
+const PASS=184;                                       // 甩過螢幕寬 17% 就算（停住放手也算）
+const FLY=.28;
+let g,ph='play',v,fl=[],pile=[],bake=[],fbo=null,stop=0,learned=!!D.store.get('會了'),best=+D.store.get('最佳')||0,best0=best,rec=0,recT=0,cnt={x:1,v:0},flash=9,tk=0,idle=0,seedNext=null;
+let lt=0,lc=null,lk='',from=null,ui=0,tw={x:0,v:0},R=null,small=null,pic=null,bigT=null,zt=0,zo=0,blob=null,url=null,saved=9,sent=0,drop=0;
+const th={x:1240,y:1700,l:60},rnd=Math.random;
+const fresh=()=>({x:0,y:0,r:0,ty:0,sx:{x:0,v:0},sy:{x:0,v:0},sr:{x:0,v:0},s:{x:1,v:0},b:{x:0,v:0},f:0,on:false,grab:0,hx:0});
+/* 紙往下滑：先慢後快，最後整張掉出去 */
+const slideOf=p=>p<=0?0:G.fall*(.20*p+.80*Math.pow(p,2.5));
+const prog=()=>g.over?1:clamp(g.ct/g.card.T);
+
+/* ───────── 開一局 ───────── */
+const begin=(seed,wait)=>{g=L.g=D.newGame(seed===undefined?(rnd()*1e9|0):seed,{wait});ph='play';v=fresh();v.sy.x=V.H*.9;v.sr.x=.10;fl=fl.filter(f=>f.last);pile=[];bake=[];fbo&&(fbo.dirty=1);stop=0;rec=0;recT=0;best0=best;flash=9;tk=0;idle=0;lc=null;ui=0;tw={x:0,v:0};drop=0;sent=0;
+  if(wait&&!learned)g.card.teach=1;closeZoom();D.free(small);if(pic)pic.width=0;small=pic=null;N.up()};
+L.enter=()=>begin(undefined,true);
+L.size=()=>{F.layout();if(fbo){D.gl.deleteTexture(fbo.gl);D.gl.deleteFramebuffer(fbo.fb)}fbo=null;bake=[];if(ph==='zoom')place()};
+
+/* ───────── 現在這張在哪 ───────── */
+const pose=()=>{const p=prog(),q=ph==='play'?p:0,sl=slideOf(q),ji=smooth(.55,1,q),t=D.now;
+  return{x:G.cx+v.x+v.sx.x+v.hx+ji*7*Math.sin(t*61),y:G.cy+sl+v.y+v.sy.x,s:F.S*v.s.x,r:((g.card.i%3)-1)*.006-.035*q*q+v.r+v.sr.x+ji*.012*Math.sin(t*47),ty:v.ty,bend:v.b.x,fl:v.f,ph:g.card.i,curl:1,sl}};
+
+/* ───────── 甩 ───────── */
+L.down=(x,y)=>{idle=0;
+  if(ph==='zoom'){zoomDown(x,y);return}
+  if(ph==='lose'){if(!ui)return;if(small&&inBox(x,y,thumbBox())){openZoom();return}restart();return}
+  const p=pose();v.on=true;v.grab=clamp((y-p.y)/(F.CH*F.S*.5),-1,1);v.x0=v.sx.x+v.hx;v.y0=v.sy.x;v.sx.x=0;v.sx.v=0;v.hx=0;v.x=v.x0;v.sr.v=0};
+L.move=()=>{if(ph!=='play'||!v.on)return;const dx=I.x-I.sx,dy=I.y-I.sy;v.x=dx+v.x0;v.y=dy*.55;v.r=-v.x*.00021*(v.grab>=-.15?1:-1)*(.5+Math.abs(v.grab));v.ty=clamp(v.x*.00055,-.42,.42)};
+L.up=()=>{if(ph==='zoom'){zoomUp();return}if(ph!=='play'||!v.on)return;v.on=false;const aim=v.x+I.vx*.14;
+  if(Math.abs(aim)>PASS&&Math.abs(v.x)>14)commit(aim<0?-1:1,I.vx);else home()};
+L.cancel=()=>{if(v.on){v.on=false;home()}};L.back=()=>{if(ph==='play'&&!g.wait)g.rest=Math.max(g.rest,.6)};      // 切出去再回來，給 0.6 秒喘口氣
+const home=()=>{v.sx.x+=v.x;v.sx.v=0;v.sy.x+=v.y;v.sr.x+=v.r;v.x=v.y=v.r=0};
+L.key=k=>{idle=0;if(ph==='zoom'){if(k)closeZoom();else doSave();return}if(ph==='lose'){if(ui)restart();return}if(!k)return;v.x=k*70;v.ty=k*.12;commit(k,k*3600)};
+function commit(dir,vx){const c=g.card,p=pose(),res=g.swipe(dir);g.ev.length=0;if(!res)return;
+  if(res==='nope'){home();v.sx.v=dir*900;N.nope();D.buzz([30,40,30]);D.shake(10);return}
+  const sp=Math.max(Math.abs(vx),3000)*dir,wide=G.wide,x1=dir<0?(wide?lerp(V.X0+90,-300,rnd()):-190+rnd()*170):(wide?lerp(1380,V.X1-90,rnd()):1270-rnd()*170);
+  const f={c,dir,t:0,d:wide?FLY*1.25:FLY,x0:p.x,y0:p.y,r0:p.r,s0:p.s,ty0:v.ty,vx:clamp(sp,-9000,9000),vy:clamp(I.vy*.6,-2200,1400)*(v.on||I.vx?1:.2),px:x1,py:lerp(G.ct+260,V.H-170,rnd()),pr:dir*(.10+rnd()*.55),ps:wide?.44+rnd()*.08:.50};
+  c.teach=0;fl.push(f);
+  if(res==='over'){f.c=Object.assign({},c);f.lost=1;lose(dir>0?'think':'mom',c);return}
+  if(!learned){learned=true;D.store.set('會了',1)}
+  const old=p.sl+v.y+v.sy.x;v=fresh();v.sy.x=old+16;v.s.x=.965;v.sr.x=-dir*.022;                               // 下一張馬上頂上來
+  cnt.x=1.32;cnt.v=0;tk=0;N.note(g.n-1,c.hit);
+  if(c.hit){stop=.12;f.d*=.85;c.st={t:F.stHit,x:clamp(500-(p.x-G.cx)*.8,290,500),y:F.DY+F.DH*.52,r:-.16,k:1.18,z:1.5,a:1};N.stamp();D.buzz([18,30,30]);D.shake(16)}
+  else{N.whoosh(.8+(g.n%8)*.05);D.buzz(8);c.row=c.k>=0?g.row:0;if(c.k>=0){f.near=1;N.pen(.9);if(c.row>=3)N.hn(1-.03*(c.row%5))}}
+  if(g.card.fresh){flash=0;N.swap();D.buzz([12,60,12])}
+  if(g.n>best){best=g.n;D.store.set('最佳',best);if(best0>0&&!rec){rec=1;recT=0;N.record();D.buzz([15,40,15,40,60]);D.shake(8)}}
+}
+
+/* ───────── 輸 ───────── */
+function lose(k,c){ph='lose';lt=0;lc=c;lk=k;ui=0;sent=0;drop=0;v.on=false;stop=0;N.bad();D.buzz([50,40,90]);D.shake(20);c.st=null;c.circ=c.note=0;c.mom=0;
+  const late=k==='momlate'||k==='slow';lk=k==='momlate'?'mom':k==='slow'?'think':k;
+  if(lk==='mom'){c.mom=1;from=late?{x:540,y:V.H+F.CH*F.S*.62,r:.0}:{x:G.wide?-420:90,y:V.H+F.CH*F.S*.60,r:.42}}
+  else from=late?{x:600,y:V.H+F.CH*F.S*.7,r:-.35}:{x:1080+F.CW*.75,y:G.cy+150,r:.62};
+  R={n:g.n,title:D.titleOf(g),lines:[['差一號','×'+g.near],['中獎','×'+g.hits],lk==='mom'?['媽媽幫你對到','×1',D.STYLE.blue]:['想太多','×1',D.STYLE.red]]}}
+/* 尺蠖：先拱背把尾巴拖上來，再把頭往前伸。回傳中心走了多少（0..1）、拱多高 */
+const STEP=4,TS=.225,T0=.28,TA=T0+STEP*TS;
+const crawl=t=>{const q=clamp((t-T0)/TS,0,STEP),i=Math.min(STEP-1,Math.floor(q)),u=q-i,a=u<.5?E.io(u*2):1,b=u<.5?0:E.io(u*2-1);return{e:(i+(a+b)*.5)/STEP,w:a-b,i}};
+function loseTick(dt){const a=lt;lt+=dt;const at=x=>a<x&&lt>=x;drop=Math.min(1,drop+dt/.34);
+  if(lk==='mom'){for(let i=0;i<STEP;i++)if(at(T0+i*TS+.01)){N.worm(i);D.buzz(8)}
+    if(at(TA))N.ding(.8);if(at(TA+.06))lc.st={t:F.stWin,x:838,y:F.CH-186-30*G.k,r:-.20,k:.60+.06*G.k,z:2.2,a:.3,t0:lt}}
+  else{if(at(.18))N.whoosh(1.2);if(at(.50)&&lc.k>=0)N.pen(1.4);if(lt>.48)lc.circ=Math.min(1,lc.circ+dt*5);if(at(.72))lc.st={t:F.stThink,x:520,y:G.free+(F.CH-G.free)*.40,r:-.085,k:Math.min(1.06,(F.CH-G.free)*.80/F.stThink.h),z:2.2,a:.3,t0:lt}}
+  const s=lc.st;if(s&&!s.hit){const u=clamp((lt-s.t0)/.08);s.z=lerp(2.2,1,E.in(u));s.a=.3+.7*u;if(u>=1){s.hit=1;s.t1=lt;N.stamp();D.shake(28);D.buzz(40)}}
+  if(s&&s.hit&&!ui&&lt-s.t1>.6){ui=1;L.frozen=0}
+  if(s&&s.hit&&!small&&lt-s.t1>.32){pic=F.poster(R);small=D.tex(1080,1920,q=>q.drawImage(pic,0,0),{q:.6,max:.6})}
+  if(small&&ui)D.spring(tw,1,150,17,dt)}          // 停格那 0.6 秒保持乾淨，之後小圖才掉進來
+function losePose(){const bx={x:G.cx,y:G.cy,r:0};
+  if(lk==='mom'){const c=crawl(lt),br=lt>TA?.10+.04*Math.sin((lt-TA)*3.4):c.w;return{x:lerp(from.x,bx.x,E.out(c.e)),y:lerp(from.y,bx.y,c.e),s:F.S,r:lerp(from.r,-.012,E.io(c.e)),curl:1,worm:lt>TA?Math.max(0,br*Math.min(1,(lt-TA)*3)):c.w,fl:3}}
+  const u=clamp((lt-.18)/.34),e=E.back(u),k=lc.st&&lc.st.hit?Math.exp(-(lt-lc.st.t1)*13)*Math.cos((lt-lc.st.t1)*46):0;
+  return{x:lerp(from.x,bx.x,e),y:lerp(from.y,bx.y,E.out(u))-Math.sin(Math.PI*u)*120,s:F.S*(1-.03*k),r:lerp(from.r,.012,e),curl:1,bend:-200*(1-u),z:260*Math.sin(Math.PI*u),fl:14*(1-u)}}
+const restart=()=>{const p=losePose();lc.mom=lc.mom&&1;fl.push({c:lc,dir:-1,t:0,d:.24,x0:p.x,y0:p.y,r0:p.r,s0:p.s,ty0:0,vx:-5200,vy:-600,px:-900,py:p.y-200,pr:-.5,ps:.8,last:1,lost:1});N.whoosh(1);D.buzz(10);begin(seedNext===null?undefined:seedNext,false)};
+L.restart=restart;
+
+/* ───────── 右上角那張小圖，點了放大、可以存 ───────── */
+const thumbBox=()=>{const w=G.wide?330:168,h=w*16/9;return G.wide?[1130,70,w,h]:[1080-w-15,V.top*.9+13,w,h]};
+const inBox=(x,y,b)=>x>b[0]-30&&x<b[0]+b[2]+30&&y>b[1]-40&&y<b[1]+b[3]+30;
+const zBox=()=>{const h=Math.min(V.H-V.top-V.bot-300,1180*16/9*.92),w=Math.min(1040,h*9/16),k=w*16/9;return[540-w/2,V.top+40+Math.max(0,(V.H-V.top-V.bot-300-k)*.5),w,k]};
+const tabY=()=>V.H-V.bot-182,tabs=()=>[[300,F[saved<2.6?'saved':'save']],[780,F.again]];
+function openZoom(){ph='zoom';zt=0;zo=0;saved=9;N.whoosh(.9);const c=pic;bigT=D.tex(1080,1920,q=>q.drawImage(c,0,0),{q:1,max:1.2});
+  try{c.toBlob(b=>{if(ph!=='zoom'||!b)return;blob=b;url=URL.createObjectURL(b);place()},'image/jpeg',.93)}catch(e){}}
+const im=()=>document.getElementById('save');
+function place(){const e=im(),b=zBox(),k=V.S/V.css;if(!url)return;e.src=url;Object.assign(e.style,{left:(b[0]-V.X0)*k+'px',top:b[1]*k+'px',width:b[2]*k+'px',height:b[3]*k+'px',display:'block'})}
+function closeZoom(){if(ph==='zoom')ph='lose';zt=0;D.free(bigT);bigT=null;const e=im();if(e){e.style.display='none';e.removeAttribute('src')}if(url)URL.revokeObjectURL(url);url=blob=null}
+let hot='';
+function zoomDown(x,y){hot='';if(y>tabY()-10){hot=x<540?'save':'again';N.pen(1)}else if(!inBox(x,y,zBox()))hot='close'}
+function zoomUp(){const h=hot;hot='';if(Math.hypot(I.x-I.sx,I.y-I.sy)>60)return;if(h==='save')doSave();else if(h==='again'){closeZoom();restart()}else if(h==='close'){closeZoom();N.up()}}
+function doSave(){if(!blob)return;window.存檔('差一號.jpg',blob).then(ok=>{if(ok){saved=0;N.stamp();D.buzz(20)}})}
+
+/* ───────── 每格 ───────── */
+L.update=dt=>{
+  idle+=I.down?0:dt;
+  D.spring(cnt,1,300,18,dt);flash+=dt;if(rec)recT+=dt;saved+=dt;
+  if(ph==='zoom'){zt=Math.min(1,zt+dt/.22);thumbTick(dt);return}
+  if(stop>0){stop-=dt;const s=fl[fl.length-1];if(s&&s.c.st)s.c.st.z=damp(s.c.st.z,1,60,dt);if(stop>0){thumbTick(dt);return}}
+  if(ph==='play'){
+    g.step(dt);for(const e of g.ev.splice(0))if(e.k==='over')lose(e.why,e.card);
+    if(ph==='play'){const p=prog(),n=p>.95?5:p>.87?4:p>.76?3:p>.62?2:p>.45?1:0;if(n>tk){tk=n;N.tick(n)}}}
+  // 這張紙自己的彈性
+  D.spring(v.b,v.on?clamp(-v.x*.9+I.vx*-.03,-420,420):0,240,17,dt);v.f=damp(v.f,v.on?Math.min(9,Math.abs(I.vx)*.006):0,8,dt)*(D.calm?.2:1);
+  D.spring(v.sy,0,900,46,dt);D.spring(v.s,1,700,30,dt);D.spring(v.sr,0,520,26,dt);if(!v.on){D.spring(v.sx,0,300,18,dt);v.ty=damp(v.ty,0,14,dt)}
+  // 飛出去的
+  for(const f of fl){f.t+=dt/f.d;const c=f.c;if(f.near){c.circ=Math.min(1,(c.circ||0)+dt*8);if(c.circ>.35)c.note=Math.min(1,(c.note||0)+dt*8)}}
+  for(let i=fl.length-1;i>=0;i--)if(fl[i].t>=1){const f=fl.splice(i,1)[0];if(!f.lost){Object.assign(f.c,{px:f.px,py:f.py,pr:f.pr,ps:f.ps});pile.push(f.c);if(pile.length>90)pile.shift();bake.push(f.c);N.rustle(.12)}}
+  if(ph==='lose')loseTick(dt);
+  thumbTick(dt)};
+/* 拇指：按著就跟手，平常縮在右下角；第一次玩先示範往左甩 */
+function thumbTick(dt){let x=960,y=V.H-140,l=46,k=9,hx=0;const wait=ph==='play'&&g.wait&&!I.down;
+  if(ph==='play'&&I.down&&v.on){x=clamp(I.x+16,V.X0+60,V.X1-40);y=clamp(I.y+20,V.H*.30,V.H-60);l=0;k=48}
+  else if(wait&&(g.card.teach?idle>.5:idle>2.6)){const c=((idle-(g.card.teach?.5:2.6))%2.1)/2.1,p=c<.16?0:c<.56?E.io((c-.16)/.40):1,on=c>.10&&c<.64;x=720-p*250;y=V.H-18-94*Math.max(0,G.k)-V.bot*.6;l=on?0:46*(c>.5?clamp((c-.64)*6):1-c/.10);if(c>.82){x=720;l=46}hx=on?-p*250:0;k=on?26:10}
+  else if(ph==='play'){const p=prog();x=960+260*smooth(.12,.5,p)+(g.wait?0:40);if(g.card.teach)y=V.H-18-94*Math.max(0,G.k)-V.bot*.6}
+  else{x=1330;y=V.H+80;k=8}
+  v.hx=damp(v.hx,hx,hx?24:12,dt);if(wait&&!v.on){v.ty=v.hx*.0005;v.r=-v.hx*.00012}
+  th.x=damp(th.x,x,k,dt);th.y=damp(th.y,y,k,dt);th.l=damp(th.l,l,18,dt)}
+
+/* ───────── 畫 ───────── */
+const flyPose=f=>{const t=1-Math.pow(1-clamp(f.t),1.45),d=f.d/1.45,t2=t*t,t3=t2*t,h0=2*t3-3*t2+1,h1=t3-2*t2+t,h2=-2*t3+3*t2,e=E.out(t),m=Math.sin(Math.PI*t);
+  return{x:h0*f.x0+h1*f.vx*d+h2*f.px,y:h0*f.y0+h1*f.vy*d+h2*f.py-m*40,r:lerp(f.r0,f.pr,e),s:lerp(f.s0,f.ps,smooth(0,1,t)),ty:lerp(f.ty0,0,e)+f.dir*.5*m,bend:-300*m,z:170*m,curl:1-t,fl:D.calm?1:11*(1-t),ph:f.c.i}};
+const base=()=>{if(!fbo){fbo=D.fbo(1);fbo.dirty=1}if(fbo.dirty){fbo.dirty=0;bake=pile.slice();D.into(fbo,()=>{D.spr(A.wall,540,V.H/2,A.wall.w,V.H);D.spr(A.vig,540,V.H/2,A.wall.w,V.H);if(V.X0<-20)for(const s of[-1,1]){const w=-V.X0;D.spr(A.side,s<0?V.X0+w/2:1080+w/2,V.H/2,w*s,V.H)}})}
+  if(bake.length)D.into(fbo,()=>bake.splice(0).forEach(F.flat));D.spr(fbo,540,V.H/2,fbo.w,V.H)};
+function header(){const w=1140,h=G.hb+40,y=h/2-40;D.shadow(520,y+34,w,h,0,90,.44);D.shadow(537,y+8,w,h,0,18,.42);D.spr(F.head,540,y,w,h);
+  const u=flash/.26,on=flash<.52&&u%1<.62,t=g.card.tgt,x0=F.hx(0)-18,x1=F.hx(2)+F.DW*F.S+18;if(on)D.rect(x0,G.hy-16,x1-x0,G.hh+32,D.RED);
+  for(let j=0;j<3;j++){const q=F.red[t[j]];D.spr(q,F.hx(j)+F.DW*F.S/2,G.hy+G.hh/2,q.w,q.h,{m:3,c:on?D.PAPER:D.RED})}
+  // 張數、最佳；右上角小圖掉進來的時候往左讓
+  const e=small&&ui&&ph!=='play'&&!G.wide?clamp(tw.x):0,sq=1-.2*e,xr=lerp(x1-18,866,e);
+  const s=String(g.n),c=rec?D.RED:D.INK,cy=G.lab+66,sn=s.length>2?1-.22*e:1,k=cnt.x*sn;let x=410;const cx=x+s.length*36*sn;
+  for(const ch of s){const q=F.num[ch],X=x+31*sn;D.spr(q,cx+(X-cx)*cnt.x,cy,q.w*k,q.h*k,{m:3,c});x+=73*sn}
+  {const q=F.zhang;D.spr(q,x+46*sn+(cnt.x-1)*60,cy+22*sn,q.w*sn,q.h*sn,{m:3,c})}
+  if(rec)D.spr(F.ring,(410+x+92*sn)/2,cy+2,(x+92*sn-410)*1.22+30,200*sn,{m:3,p1:clamp(recT/.4),c:D.RED});
+  if(rec){const z=(1+.6*Math.exp(-recT*12))*sq;D.spr(F.newrec,xr-F.newrec.w*sq/2,cy+16,F.newrec.w*z,F.newrec.h*z,{})}
+  else if(best>0){const b=String(best),w2=(F.best.w+b.length*35+4)*sq,X=xr-w2;D.spr(F.bars,xr-w2/2,G.lab+28,w2,50*sq);D.spr(F.best,X+F.best.w*sq/2,cy+36,F.best.w*sq,F.best.h*sq);[...b].forEach((ch,i)=>D.spr(F.tiny[ch],X+(F.best.w+26+i*35)*sq,cy+34,40*sq,70*sq))}
+  else D.spr(F.bars,x1-18-115,cy,230,86)}
+L.draw=()=>{base();
+  const cp=ph==='play'?pose():null;
+  for(const f of fl)if(f.t>.62&&!f.last)F.card(f.c,flyPose(f),{sh:.8,n:[8,12]});
+  if(cp){const nx=g.next;                              // 下一張已經墊在底下，跟著一起滑
+    if(!g.over){const p=Object.assign({},cp,{x:cp.x-v.x-v.sx.x-v.hx+12,y:cp.y-v.y+12,r:cp.r-v.r-v.sr.x+.012,ty:0,bend:0,fl:0,s:cp.s*.992,ph:0});F.card(nx,p,{sh:.7,dim:.95,n:[6,12]})}
+    F.card(g.card,cp,{sh:1})}
+  else if(drop<1&&lk!=='slow'){const p={x:G.cx,y:G.cy+E.in(drop)*V.H*1.1,s:F.S,r:-.10*drop,curl:1};F.card(g.next,p,{sh:.7,n:[6,12]})}
+  if(ph!=='play'){const a=.26*smooth(.1,.6,lt);D.rect(V.X0-20,-20,V.X1-V.X0+40,V.H+40,[.16,.14,.11,a]);const p=losePose();if(lt>(lk==='mom'?T0-.02:.17))F.card(lc,p,{sh:1,n:[12,24]})}
+  for(const f of fl)if(f.t<=.62||f.last)F.card(f.c,flyPose(f),{sh:.8});
+  header();
+  if(small&&ui&&ph==='lose'){const b=thumbBox(),e=tw.x,z=1+.0*e,X=b[0]+b[2]/2+(1-e)*340,Y=b[1]+b[3]/2-(1-e)*160,r=.05+(1-e)*.5+.012*Math.sin(D.now*2.2);D.shadow(X-8,Y+14,b[2]*.98,b[3]*.98,r,34,.5);D.spr(null,X,Y,b[2]+14,b[3]+14,{r,m:4,c:[.98,.965,.93,1]});D.spr(small,X,Y,b[2]*z,b[3]*z,{r})}
+  if(ph==='lose'&&ui){sent=Math.min(1,sent+D.dt/.3);const e=E.back(sent),t=F.again;const y=V.H-V.bot*.6+22+190*(1-e);D.shadow(534,y+4,t.w*.9,t.h*.9,.02,44,.42);D.spr(t,540,y,t.w*.92,t.h*.92,{r:.02})}
+  if(ph==='zoom')zoomDraw();
+  if(th.y<V.H+60&&ph!=='zoom')F.thumb(th.x,th.y,th.l,(th.x-822)*.00026)};
+function zoomDraw(){const e=E.out(zt),b=zBox();D.rect(V.X0-20,-20,V.X1-V.X0+40,V.H+40,[.13,.12,.10,.72*e]);const a=thumbBox(),x=lerp(a[0]+a[2]/2,b[0]+b[2]/2,e),y=lerp(a[1]+a[3]/2,b[1]+b[3]/2,e),w=lerp(a[2],b[2],e),h=w*16/9,r=.05*(1-e);
+  D.shadow(x-16,y+30,w,h,r,70,.6);D.spr(null,x,y,w+18,h+18,{r,m:4,c:[.98,.965,.93,1]});D.spr(bigT||small,x,y,w,h,{r});
+  tabs().forEach(([cx,t],i)=>{const yy=tabY()+150+220*(1-e)-(hot===(i?'again':'save')?-16:0),r=i?.018:-.022;D.shadow(cx-8,yy+4,t.w*.97,t.h,r,46,.5);D.spr(t,cx,yy,t.w,t.h,{r})})}
+
+/* ───────── 測試用 ───────── */
+L.warm=()=>[A.wall,A.vig,A.side,F.head,...'482'].map(t=>typeof t==='string'?F.red[t]:t).concat(F.blank,Object.values(F.dig),[F.teach,A.thumb,A.thumbSh,A.thumbSh2,A.circ[0],A.note1,F.stHit],Object.values(F.num),[F.zhang,F.bars,F.best,...F.mom,F.stThink,F.stWin,A.circ[1],A.note2,A.soy,F.again,...Object.values(F.red),...Object.values(F.tiny),F.newrec,F.ring,F.save,F.saved,()=>F.posterBg()]);
+window.玩={
+  狀態:()=>({幕:ph==='play'?(g.wait?'教學':'玩'):ph==='lose'?(ui?'輸了，可以重來':'輸'):'放大圖',張數:g.n,最佳:best,本期:g.card.tgt,號碼:g.card.no,種類:g.card.kind,該往:g.card.hit?'右':'左',過了:+g.ct.toFixed(3),限時:+g.card.T.toFixed(3),秒:+g.t.toFixed(2),差一號:g.near,中獎:g.hits,怎麼輸:g.over?g.over.k:'',稱號:g.over?D.titleOf(g):''}),
+  種子:n=>{seedNext=n;D.manual=true;learned=true;begin(n,false);return 玩.狀態()},
+  快轉:s=>{D.manual=true;D.step(s);return 玩.狀態()},
+  甩:d=>{L.key(d==='右'||d>0?1:-1);return 玩.狀態()},
+  真的時間:()=>{D.manual=false;seedNext=null}};
+})();
+</script>
+<script>
+/* 差一號（好玩版）｜開機：先畫第一眼要用的，其他的邊玩邊補 */
+'use strict';
+(function(){
+const D=window.D1,A=D.A,F=D.F;D.onSize=()=>{A.size();F.build()};
+let q=[],n=0;const up=D.render;D.render=()=>{up();if(q.length&&++n%2===0){for(let i=0;i<4&&q.length;i++){const t=q.shift();if(typeof t==='function'?(t(),1):D.warm(t))break}}};
+D.boot=()=>{const cv=document.getElementById('c');if(!D.start(cv)){document.getElementById('sorry').style.display='flex';return}
+  D.onSize();D.play.warm().forEach((t,i)=>i<24&&typeof t!=='function'?D.warm(t):q.push(t));const s=D.play.size;D.play.size=()=>{s();q=D.play.warm()};D.go(D.play)};
+D.queue=()=>q.length;
+})();
+/* 存檔(檔名, blob)：外面那頁代存／claude.ai 的存檔／手機分享／電腦下載。有存成回 true */
+{let D=null;const ask=()=>{try{return window.claude&&claude.use?claude.use('downloads').then(d=>D=d,()=>null):Promise.resolve(null)}catch(e){return Promise.resolve(null)}};ask();
+const tip=t=>{const e=document.createElement('div');e.textContent=t;e.style.cssText='position:fixed;left:50%;top:46%;transform:translate(-50%,-50%) rotate(-3deg);background:#F2EEE3;color:#1A1A1A;border:3px solid #1A1A1A;font:700 20px/1.4 "Noto Sans TC","PingFang TC",sans-serif;padding:10px 18px;z-index:99;pointer-events:none;white-space:nowrap';document.body.append(e);setTimeout(()=>e.remove(),2400)};
+window.存檔=async(name,blob)=>{if(!blob)return false;
+  if(window.name==='story-play'){const id=Math.random(),ok=await new Promise(async r=>{const h=e=>{if(e.data&&e.data.id===id&&e.data.k==='存檔好了'){removeEventListener('message',h);r(e.data.ok)}};addEventListener('message',h);setTimeout(()=>r(1),9e4);parent.postMessage({k:'存檔',id,name,type:blob.type,buf:await blob.arrayBuffer()},'*')});if(!ok)tip('這裡存不了，直接截圖就好');return!!ok}
+  if(!D&&window.claude)await Promise.race([ask(),new Promise(r=>setTimeout(r,1200))]);
+  if(D){try{await D.save({filename:name,data:blob});return true}catch(e){if(e&&e.code!=='declined'&&e.code!=='rate_limited')tip('這裡存不了，直接截圖就好');return false}}
+  const f=new File([blob],name,{type:blob.type});if(matchMedia('(pointer:coarse)').matches&&navigator.canShare&&navigator.canShare({files:[f]})){try{await navigator.share({files:[f]});return true}catch(e){if(e&&e.name!=='AbortError')tip('長按圖片就能存');return false}}
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3e4);return true}}
+</script>
+<script>D1.boot()</script>
+</body>
+</html>
