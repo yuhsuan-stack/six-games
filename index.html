@@ -6,44 +6,45 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html{background:#111214;color:#f1efe9;font-family:"PingFang TC","Noto Sans TC","Microsoft JhengHei",system-ui,sans-serif}
-html.lock,html.lock body{overflow:hidden}
-body{margin:0}
-[hidden]{display:none!important}
-main{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px 8px;padding:10px 10px 28px;max-width:1080px;margin:auto}
-main button{appearance:none;border:0;padding:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer;min-width:0}
-img{display:block;width:100%;aspect-ratio:390/844;object-fit:cover;background:#222}
-main b{display:block;margin-top:8px;font-size:clamp(16px,4.3vw,20px);line-height:1.3;white-space:nowrap}
-main span{display:block;margin-top:2px;font-size:15px;line-height:1.4;color:#b7b3a9}
-main button:focus-visible img{outline:3px solid #ff7a1a;outline-offset:2px}
-main button:active img{opacity:.8}
-@media(min-width:760px){main{gap:28px 20px;padding:24px;max-width:960px}}
-#play{position:fixed;inset:0;background:#000;display:flex;flex-direction:column;z-index:9}
-#play header{display:flex;align-items:center;gap:12px;padding:env(safe-area-inset-top) 6px 0;background:#111214}
-#play .x{appearance:none;border:0;background:none;color:inherit;font:700 16px/1 inherit;font-family:inherit;min-height:44px;padding:0 12px;cursor:pointer}
-#play .n{margin-left:auto}
+html,body{margin:0;height:100%;overflow:hidden;background:#111214;color:#f1efe9;font-family:"PingFang TC","Noto Sans TC","Microsoft JhengHei",system-ui,sans-serif;overscroll-behavior:none}
+iframe{position:absolute;inset:0;width:100%;height:100%;border:0;display:block}
+#menu{position:fixed;inset:0}
+#menu iframe{opacity:0;transition:opacity .25s}#menu iframe.on{opacity:1}
+#play{position:fixed;inset:0;background:#000;display:flex;flex-direction:column;z-index:9;visibility:hidden;opacity:0;transition:opacity .16s}
+#play.on{visibility:visible;opacity:1}
+#play header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:env(safe-area-inset-top) 6px 0;background:#111214}
+#play button{appearance:none;border:0;background:none;color:inherit;font:700 16px/1 inherit;font-family:inherit;min-height:44px;padding:0 12px;cursor:pointer;white-space:nowrap}
 #hold{flex:1;position:relative;min-height:0;background:#000 center/contain no-repeat}
-iframe{position:absolute;inset:0;width:100%;height:100%;border:0;display:block;opacity:0}
-iframe.on{opacity:1;background:#000}
+#hold iframe{opacity:0}#hold iframe.on{opacity:1;background:#000}
+@media(prefers-reduced-motion:reduce){#play,#menu iframe{transition:none}}
 </style></head>
-<body><main>
-<button data-play="off" data-name="差一號"><img src="t/off.jpg" alt=""><b>差一號</b><span>中了往右<br>沒中往左</span></button>
-<button data-play="green" data-name="小綠人上班中"><img src="t/green.jpg" alt=""><b>小綠人上班中</b><span>點一下<br>跳</span></button>
-<button data-play="ten" data-name="再十分鐘"><img src="t/ten.jpg" alt=""><b>再十分鐘</b><span>左邊點左<br>右邊點右</span></button>
-<button data-play="marble" data-name="樓上在打彈珠"><img src="t/marble.jpg" alt=""><b>樓上在打彈珠</b><span>哪層吵<br>敲哪層</span></button>
-<button data-play="light" data-name="採光佳"><img src="t/light.jpg" alt=""><b>採光佳</b><span>拖光<br>照貓</span></button>
-<button data-play="door" data-name="關門關門關門"><img src="t/door.jpg" alt=""><b>關門關門關門</b><span>按住關<br>他看就放</span></button>
-</main>
-<div id="play" hidden role="dialog" aria-modal="true"><header><button class="x">‹ 全部</button><button class="x n">下一個 ›</button></header><div id="hold"></div></div>
+<body>
+<div id="menu"></div>
+<div id="play" role="dialog" aria-modal="true" aria-label="遊戲" inert><header><button class="x">‹ 全部</button><button class="h">怎麼玩</button><button class="n">下一個 ›</button></header><div id="hold"></div></div>
 <script>
-const P=document.getElementById('play'),H=document.getElementById('hold'),B=[...document.querySelectorAll('[data-play]')];let F=null,at=-1;
-// 遊戲在框裡，要存圖就請這一頁代存
+const $=s=>document.querySelector(s),P=$('#play'),H=$('#hold'),M=$('#menu');
+const G=[["off", "差一號"], ["green", "小綠人上班中"], ["ten", "再十分鐘"], ["marble", "樓上在打彈珠"], ["light", "採光佳"], ["door", "關門關門關門"]],S=["poke", "claw", "vend"];
+const 存={get(k){try{return localStorage.getItem('xuandan.'+k)}catch{return null}},set(k,v){try{localStorage.setItem('xuandan.'+k,v)}catch{}}};
+let 玩過=(存.get('玩過')||'').split(',').filter(k=>G.some(g=>g[0]===k)),輪=+存.get('輪')||1,場=null,F=null,at=-1,開著=false,預=null;
+// 存圖：遊戲在框裡，要存圖就請這一頁代存
 addEventListener('message',async e=>{const m=e.data;if(!F||e.source!==F.contentWindow||!m||m.k!=='存檔')return;let ok=0;const data=new Blob([m.buf],{type:m.type});
 const f=new File([data],m.name,{type:m.type}),手機=matchMedia('(pointer:coarse)').matches;
 if(手機&&navigator.canShare&&navigator.canShare({files:[f]})){try{await navigator.share({files:[f]});ok=1}catch(x){if(x&&x.name==='AbortError')ok=1}}
 if(!ok){try{const a=document.createElement('a');a.href=URL.createObjectURL(data);a.download=m.name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),6e4);ok=1}catch{}}
 e.source.postMessage({k:'存檔好了',id:m.id,ok},'*')});
-const go=i=>{at=(i+B.length)%B.length;const b=B[at];F=document.createElement('iframe');F.name='story-play';F.title=b.dataset.name;F.allow='autoplay; fullscreen';const f=F;H.style.backgroundImage=`linear-gradient(#0008,#0008),url(t/${b.dataset.play}.jpg)`;f.onload=()=>{setTimeout(()=>{f.className='on';f.focus()},350)};f.src='g/'+b.dataset.play+'.html';H.replaceChildren(f);P.hidden=false;document.documentElement.classList.add('lock')};
-const shut=()=>{if(P.hidden)return;P.hidden=true;H.replaceChildren();F=null;document.documentElement.classList.remove('lock');B[at]&&B[at].focus({preventScroll:true})};
-B.forEach((b,i)=>b.onclick=()=>go(i));P.querySelector('.x').onclick=shut;P.querySelector('.n').onclick=()=>go(at+1);addEventListener('keydown',e=>e.key==='Escape'&&shut());
+// 選單：每次打開隨機一種，不跟上次一樣。網址尾巴 #poke #claw #vend 可以指定
+const 選=()=>{const h=location.hash.slice(1);if(S.includes(h))return h;const 上=存.get('場');let 袋=(存.get('袋')||'').split(',').filter(x=>S.includes(x));if(!袋.length)袋=S.slice();const L=袋.filter(x=>x!==上),P=L.length?L:S.filter(x=>x!==上).concat(S).slice(0,Math.max(1,S.length-1)),s=P[Math.random()*P.length|0];存.set('場',s);存.set('袋',袋.filter(x=>x!==s).join());return s};   // 袋＝這一圈還沒出現的，三種都出現過才重來
+const 說=o=>場&&場.contentWindow&&場.contentWindow.postMessage(o,'*'),記=()=>{存.set('玩過',玩過.join());存.set('輪',輪)};
+const 開選單=()=>{場=document.createElement('iframe');場.name='menu';場.title='選遊戲';場.allow='autoplay';場.src='s/'+選()+'.html';M.replaceChildren(場);const f=場;setTimeout(()=>f.className='on',6000)};
+addEventListener('message',e=>{const m=e.data;if(!場||e.source!==場.contentWindow||!m)return;
+if(m.k==='場好了'){場.className='on';說({k:'狀態',玩過,輪})}
+else if(m.k==='開始'){const i=G.findIndex(g=>g[0]===m.g);if(i>=0)裝(i)}
+else if(m.k==='進'){const i=G.findIndex(g=>g[0]===m.g);if(i>=0)進(i)}
+else if(m.k==='重來'){玩過=[];輪++;記()}});
+// 遊戲：手指一按就先載，動畫完才蓋上來
+const 裝=(i,教)=>{at=(i+G.length)%G.length;const[k,名]=G[at],f=document.createElement('iframe');F=f;f.name='story-play';f.title=名;f.allow='autoplay; fullscreen';H.style.backgroundImage=`linear-gradient(#0008,#0008),url(t/${k}.jpg)`;f.好=false;f.onload=()=>{f.好=true;setTimeout(()=>{if(F!==f)return;f.className='on';開著&&f.focus()},350)};f.src='g/'+k+'.html'+(教===true?'#how':'');H.replaceChildren(f)};
+const 進=i=>{if(at!==i||!F)裝(i);const k=G[at][0];if(!玩過.includes(k)){玩過.push(k);記()}開著=true;P.classList.add('on');P.inert=false;M.inert=true;F.好&&F.focus()};
+const 退=()=>{if(!開著)return;開著=false;const k=G[at][0];P.classList.remove('on');P.inert=true;M.inert=false;H.replaceChildren();F=null;at=-1;說({k:'回',g:k,玩過,輪});場&&場.focus()};
+$('#play .x').onclick=退;$('#play .n').onclick=()=>{const i=(at+1)%G.length;裝(i);進(i)};$('#play .h').onclick=()=>裝(at,true);addEventListener('keydown',e=>e.key==='Escape'&&退());
+開選單();
 </script></body></html>
